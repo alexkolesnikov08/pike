@@ -142,6 +142,8 @@ void test_fen() {
         "4k3/4p3/8/3PpP2/8/8/8/4K3 w - e6 0 1",
         "1qqqqqq1/q6q/2q4q/q6q/R1q4q/q6q/Rq4rB/kq1qqqbK b - - 0 1",
         "4k3/ppppppppp/8/8/8/8/PPPPPPPP/4K3 w - - 0 1",
+        // 7 ферзей при 8 пешках: лишние ферзи не могли появиться.
+        "4k3/8/8/8/8/8/PPPPPPPP/QQQQQQQK w - - 0 1",
     };
     for (const char* f : bad_fens) {
         Position pos;

@@ -1,6 +1,7 @@
 #include "position.h"
 #include "zobrist.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <charconv>
@@ -196,8 +197,17 @@ bool Position::parse_fen(std::string_view fen) {
         return false;
     }
     // Невозможный материал: не больше 8 пешек и 16 фигур на сторону.
+    // Каждая лишняя фигура сверх исходного комплекта требует превращения.
     for (const Color c : {WHITE, BLACK}) {
-        if (popcount(pieces(c, PAWN)) > 8 || popcount(pieces(c)) > 16) {
+        const int pawns = popcount(pieces(c, PAWN));
+        if (pawns > 8 || popcount(pieces(c)) > 16) {
+            return false;
+        }
+        const int extra_pieces = std::max(0, popcount(pieces(c, QUEEN)) - 1) +
+                                 std::max(0, popcount(pieces(c, ROOK)) - 2) +
+                                 std::max(0, popcount(pieces(c, BISHOP)) - 2) +
+                                 std::max(0, popcount(pieces(c, KNIGHT)) - 2);
+        if (extra_pieces > 8 - pawns) {
             return false;
         }
     }
