@@ -107,7 +107,9 @@ struct Tables {
         for (int c = 0; c < COLOR_NB; ++c) {
             for (int pt = 0; pt < PIECE_TYPE_NB; ++pt) {
                 for (Square sq = SQ_A1; sq <= SQ_H8; ++sq) {
-                    const Square index = c == WHITE ? sq : Square(sq ^ 56);
+                    // Таблицы PeSTO записаны с a8=0. У нас a1=0, поэтому
+                    // белым нужен переворот по вертикали, чёрным — прямой индекс.
+                    const Square index = c == WHITE ? Square(sq ^ 56) : sq;
                     mg[c][pt][sq] = MgValue[pt] + MgTable[pt][index];
                     eg[c][pt][sq] = EgValue[pt] + EgTable[pt][index];
                 }
@@ -144,6 +146,47 @@ int evaluate(const Position& pos) {
         if (popcount(pos.pieces(c, BISHOP)) >= 2) {
             mg[int(c)] += 30;
             eg[int(c)] += 50;
+        }
+    }
+
+    // Простейшая конверсия эндшпиля: если у соперника только король, а у
+    // сильной стороны есть лишний материал, гоним короля к краю и подводим
+    // своего. Без этого KQK/KRK/KBNK могут ходить по кругу до 50 ходов.
+    if (pos.pieces(PAWN) == 0) {
+        for (const Color c : {WHITE, BLACK}) {
+            const Color them = ~c;
+            if ((pos.pieces(them) & ~pos.pieces(them, KING)) == 0 &&
+                (pos.pieces(c) & ~pos.pieces(c, KING)) != 0) {
+                const Square strong_king = pos.king_square(c);
+                const Square weak_king = pos.king_square(them);
+                const int edge = std::min({file_of(weak_king), 7 - file_of(weak_king),
+                                           rank_of(weak_king), 7 - rank_of(weak_king)});
+                const int king_distance =
+                    std::max(std::abs(file_of(strong_king) - file_of(weak_king)),
+                             std::abs(rank_of(strong_king) - rank_of(weak_king)));
+                int bonus = (3 - edge) * 40 + (14 - king_distance) * 4;
+
+                // KBNK: гнать короля в угол цвета слона.
+                const Bitboard bishops = pos.pieces(c, BISHOP);
+                const Bitboard knights = pos.pieces(c, KNIGHT);
+                if (popcount(bishops) == 1 && popcount(knights) == 1 &&
+                    popcount(pos.pieces(c) & ~pos.pieces(c, KING)) == 2) {
+                    const Square bishop = lsb_square(bishops);
+                    const bool light = ((file_of(bishop) + rank_of(bishop)) & 1) != 0;
+                    const Square corner1 = light ? SQ_A8 : SQ_A1;
+                    const Square corner2 = light ? SQ_H1 : SQ_H8;
+                    const auto chebyshev = [](Square a, Square b) {
+                        return std::max(std::abs(file_of(a) - file_of(b)),
+                                        std::abs(rank_of(a) - rank_of(b)));
+                    };
+                    const int corner_distance =
+                        std::min(chebyshev(weak_king, corner1), chebyshev(weak_king, corner2));
+                    bonus += (7 - corner_distance) * 25;
+                }
+
+                mg[int(c)] += bonus;
+                eg[int(c)] += bonus;
+            }
         }
     }
 

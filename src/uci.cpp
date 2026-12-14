@@ -70,7 +70,7 @@ void UCI::cmd_display() {
 }
 
 void UCI::cmd_position(std::istringstream& is) {
-    stop_search();
+    stop_search(false);
 
     std::string token;
     if (!(is >> token)) {
@@ -127,8 +127,8 @@ void UCI::cmd_position(std::istringstream& is) {
 
 void UCI::start_search(const Limits& limits) {
     stop_search(true);
-    suppress_bestmove_.store(false);
-    stop_.store(false);
+    suppress_bestmove_.store(false, std::memory_order_release);
+    stop_.store(false, std::memory_order_release);
 
     const Position snapshot = pos_;
     search_thread_ = std::thread([this, snapshot, limits]() {
@@ -138,16 +138,23 @@ void UCI::start_search(const Limits& limits) {
         search_limits.movetime = limits.movetime;
         search_limits.infinite = limits.infinite;
 
-        // P2: грубый бюджет до полноценного time management. Не даём
-        // просрочить партию в 3+0 из-за отсутствия soft/hard.
+        // P2: грубый бюджет до полноценного time management. Оставляем
+        // запас на задержку GUI и не тратим больше половины остатка.
         if (!search_limits.infinite && search_limits.movetime < 0 && search_limits.depth <= 0 &&
             search_limits.nodes <= 0) {
             const Color us = snapshot.side_to_move();
             const long long remaining = us == WHITE ? limits.wtime : limits.btime;
             const long long increment = us == WHITE ? limits.winc : limits.binc;
             if (remaining >= 0) {
-                long long budget = remaining / 20 + increment / 2;
-                budget = std::max(10LL, std::min(budget, 500LL));
+                constexpr long long kOverhead = 25;
+                const int moves_to_go = limits.movestogo > 0 ? limits.movestogo : 20;
+                const long long usable = std::max(0LL, remaining - kOverhead);
+                long long budget = usable / moves_to_go + increment * 3 / 4;
+                const long long cap = std::min(500LL, std::max(1LL, usable / 2));
+                budget = std::clamp(budget, 0LL, cap);
+                if (usable <= 2) {
+                    budget = 0;
+                }
                 search_limits.movetime = budget;
             }
         }
@@ -178,7 +185,15 @@ void UCI::start_search(const Limits& limits) {
         };
 
         const SearchResult result = search(snapshot, search_limits, stop_, on_info);
-        if (!suppress_bestmove_.load(std::memory_order_relaxed)) {
+
+        // UCI: в режиме infinite bestmove уходит только после stop.
+        if (limits.infinite) {
+            while (!stop_.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+
+        if (!suppress_bestmove_.load(std::memory_order_acquire)) {
             send("bestmove " + move_to_uci(result.best));
         }
     });
@@ -187,9 +202,9 @@ void UCI::start_search(const Limits& limits) {
 void UCI::stop_search(bool emit_bestmove) {
     if (search_thread_.joinable()) {
         if (!emit_bestmove) {
-            suppress_bestmove_.store(true, std::memory_order_relaxed);
+            suppress_bestmove_.store(true, std::memory_order_release);
         }
-        stop_.store(true, std::memory_order_relaxed);
+        stop_.store(true, std::memory_order_release);
         search_thread_.join();
     }
 }

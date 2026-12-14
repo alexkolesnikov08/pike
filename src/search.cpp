@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <limits>
+#include <unordered_map>
 #include <utility>
 
 namespace pike {
@@ -49,6 +49,10 @@ class Searcher {
         : pos_(std::move(pos)), limits_(limits), external_stop_(stop), on_info_(on_info) {
         if (limits_.movetime >= 0) {
             deadline_ = Clock::now() + std::chrono::milliseconds(limits_.movetime);
+        }
+        repetition_counts_.reserve(512);
+        for (const Key key : pos_.key_history()) {
+            ++repetition_counts_[key];
         }
     }
 
@@ -102,14 +106,69 @@ class Searcher {
     }
 
   private:
+    void do_move(Move m) {
+        pos_.make_move(m);
+        ++repetition_counts_[pos_.key()];
+    }
+
+    void undo_move(Move m) {
+        auto it = repetition_counts_.find(pos_.key());
+        if (it != repetition_counts_.end()) {
+            if (--it->second == 0) {
+                repetition_counts_.erase(it);
+            }
+        }
+        pos_.unmake_move(m);
+    }
+
+    bool insufficient_material() const {
+        if ((pos_.pieces(PAWN) | pos_.pieces(ROOK) | pos_.pieces(QUEEN)) != 0) {
+            return false;
+        }
+        const Bitboard knights = pos_.pieces(KNIGHT);
+        const Bitboard bishops = pos_.pieces(BISHOP);
+        const int minors = popcount(knights) + popcount(bishops);
+        if (minors <= 1) {
+            return true;
+        }
+        // K+B против K+B с одноцветными слонами.
+        if (knights == 0 && popcount(bishops) == 2) {
+            Square first = NO_SQUARE;
+            Bitboard bb = bishops;
+            bool same_color = true;
+            while (bb != 0) {
+                const Square sq = pop_lsb(bb);
+                if (first == NO_SQUARE) {
+                    first = sq;
+                } else if (((file_of(sq) + rank_of(sq)) & 1) !=
+                           ((file_of(first) + rank_of(first)) & 1)) {
+                    same_color = false;
+                }
+            }
+            return same_color;
+        }
+        return false;
+    }
+
+    bool is_draw() const {
+        if (pos_.rule50() >= 100) {
+            return true;
+        }
+        if (insufficient_material()) {
+            return true;
+        }
+        const auto it = repetition_counts_.find(pos_.key());
+        return it != repetition_counts_.end() && it->second >= 2;
+    }
+
     Move first_legal_move() {
         MoveList list;
         generate_pseudo_legal(pos_, list);
         for (int i = 0; i < list.size; ++i) {
             const Move m = list.moves[i];
-            pos_.make_move(m);
+            do_move(m);
             const bool legal = mover_king_safe();
-            pos_.unmake_move(m);
+            undo_move(m);
             if (legal) {
                 return m;
             }
@@ -126,11 +185,7 @@ class Searcher {
         if (stopped_) {
             return true;
         }
-        if (external_stop_.load(std::memory_order_relaxed)) {
-            stopped_ = true;
-            return true;
-        }
-        if (limits_.nodes > 0 && nodes_ >= static_cast<std::uint64_t>(limits_.nodes)) {
+        if (external_stop_.load(std::memory_order_acquire)) {
             stopped_ = true;
             return true;
         }
@@ -141,9 +196,21 @@ class Searcher {
         return false;
     }
 
+    bool node_limit_hit() {
+        if (limits_.nodes > 0 && nodes_ >= static_cast<std::uint64_t>(limits_.nodes)) {
+            stopped_ = true;
+            return true;
+        }
+        return false;
+    }
+
     int move_score(Move m) const {
         if (move_flag(m) == PROMOTION) {
             return 90000 + piece_value(promotion_type(m));
+        }
+        if (move_flag(m) == EN_PASSANT) {
+            const Piece attacker = pos_.piece_on(from_sq(m));
+            return 10000 + 10 * piece_value(PAWN) - piece_value(type_of(attacker));
         }
         const Piece victim = pos_.piece_on(to_sq(m));
         if (victim != NO_PIECE) {
@@ -166,8 +233,15 @@ class Searcher {
 
         pv_length_[ply] = ply;
 
+        if (is_draw()) {
+            return 0;
+        }
+
         ++nodes_;
-        if ((nodes_ & 1023U) == 0 && check_limits()) {
+        if (node_limit_hit()) {
+            return 0;
+        }
+        if ((nodes_ & 255U) == 0 && check_limits()) {
             return 0;
         }
 
@@ -191,14 +265,14 @@ class Searcher {
             if (!in_check && !is_capture_or_promotion(pos_, m)) {
                 continue;
             }
-            pos_.make_move(m);
+            do_move(m);
             if (!mover_king_safe()) {
-                pos_.unmake_move(m);
+                undo_move(m);
                 continue;
             }
             ++legal;
             const int score = -qsearch(-beta, -alpha, ply + 1);
-            pos_.unmake_move(m);
+            undo_move(m);
             if (stopped_) {
                 return 0;
             }
@@ -223,8 +297,7 @@ class Searcher {
             return evaluate(pos_);
         }
 
-        ++nodes_;
-        if ((nodes_ & 1023U) == 0 && check_limits()) {
+        if (is_draw()) {
             return 0;
         }
 
@@ -233,6 +306,14 @@ class Searcher {
                 return qsearch(alpha, beta, ply);
             }
             depth = 1; // в шахе ищем все ответы, а не только взятия
+        }
+
+        ++nodes_;
+        if (node_limit_hit()) {
+            return 0;
+        }
+        if ((nodes_ & 255U) == 0 && check_limits()) {
+            return 0;
         }
 
         const bool in_check = pos_.in_check();
@@ -246,15 +327,15 @@ class Searcher {
 
         for (int i = 0; i < list.size; ++i) {
             const Move m = list.moves[i];
-            pos_.make_move(m);
+            do_move(m);
             if (!mover_king_safe()) {
-                pos_.unmake_move(m);
+                undo_move(m);
                 continue;
             }
 
             ++legal;
             const int score = -negamax(depth - 1, -beta, -alpha, ply + 1);
-            pos_.unmake_move(m);
+            undo_move(m);
 
             if (stopped_) {
                 return 0;
@@ -288,6 +369,7 @@ class Searcher {
     Clock::time_point deadline_ = Clock::time_point::max();
     std::uint64_t nodes_ = 0;
     bool stopped_ = false;
+    std::unordered_map<Key, int> repetition_counts_;
     Move pv_table_[MAX_PLY][MAX_PLY]{};
     int pv_length_[MAX_PLY]{};
 };

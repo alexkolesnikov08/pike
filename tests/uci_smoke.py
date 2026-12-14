@@ -156,6 +156,16 @@ def main() -> int:
         assert line == "bestmove 0000", line
         engine.assert_no_extra_bestmove()
 
+        # go infinite не должен присылать bestmove до stop, даже если мат найден.
+        engine.send("position fen 7k/8/6K1/8/8/8/8/1Q6 w - - 0 1")
+        engine.send("go infinite")
+        time.sleep(0.2)
+        engine.assert_no_extra_bestmove(0.1)
+        engine.send("stop")
+        line, _ = engine.wait_line(bestmove_predicate, 2.0, "bestmove after infinite mate")
+        assert line == "bestmove b1b8", line
+        engine.assert_no_extra_bestmove()
+
         # Ponder не поддержан: команда не должна запускать поиск.
         engine.send("position startpos")
         engine.send("go ponder movetime 1")

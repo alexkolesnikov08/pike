@@ -29,6 +29,8 @@ class Position {
     Color side_to_move() const { return side_; }
     Key key() const { return key_; }
     Key compute_key() const;
+    // Ключи всех позиций партии, включая текущую.
+    std::vector<Key> key_history() const;
 
     Piece piece_on(Square s) const { return is_ok(s) ? board_[s] : NO_PIECE; }
     Bitboard pieces(PieceType pt) const { return by_type_[pt]; }

@@ -228,6 +228,20 @@ void test_search() {
     CHECK(pos.set("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1"));
     CHECK(evaluate(pos) == 10); // tempo для стороны, которая ходит
 
+    // Ориентация таблиц: пешка на 7-й линии должна цениться выше, чем на 2-й.
+    CHECK(pos.set("4k3/8/8/8/8/8/P7/4K3 w - - 0 1"));
+    const int pawn_a2 = evaluate(pos);
+    CHECK(pos.set("4k3/P7/8/8/8/8/8/4K3 w - - 0 1"));
+    const int pawn_a7 = evaluate(pos);
+    CHECK(pawn_a7 > pawn_a2 + 50);
+
+    // Смена стороны хода на той же доске: разница только в tempo.
+    CHECK(pos.set("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"));
+    const int kiwipete_w = evaluate(pos);
+    CHECK(pos.set("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R b KQkq - 0 1"));
+    const int kiwipete_b = evaluate(pos);
+    CHECK(kiwipete_w + kiwipete_b == 20);
+
     CHECK(pos.set(START_FEN));
     SearchLimits limits;
     limits.depth = 3;
@@ -256,6 +270,26 @@ void test_search() {
     const SearchResult stopped = search(pos, limits, already_stopped);
     CHECK(stopped.best != MOVE_NONE);
     CHECK(pos.is_legal(stopped.best));
+
+    // 50-ходовое правило и недостаточный материал — ничья.
+    CHECK(pos.set("7k/8/8/8/8/8/8/KQ6 w - - 100 1"));
+    const SearchResult fifty = search(pos, limits, stop);
+    CHECK(fifty.score == 0);
+    CHECK(pos.set("7k/8/8/8/8/8/8/K6K w - - 0 1") == false); // два белых короля
+    CHECK(pos.set("7k/8/8/8/8/8/8/K7 w - - 0 1"));
+    const SearchResult bare = search(pos, limits, stop);
+    CHECK(bare.score == 0);
+
+    // Повторение стартовой позиции (дважды) — поиск видит ничью.
+    CHECK(pos.set(START_FEN));
+    for (const char* move : {"g1f3", "g8f6", "f3g1", "f6g8"}) {
+        const Move m = pos.move_from_uci(move);
+        CHECK(m != MOVE_NONE);
+        CHECK(pos.is_legal(m));
+        pos.make_move(m);
+    }
+    const SearchResult repetition = search(pos, limits, stop);
+    CHECK(repetition.score == 0);
 }
 
 void test_move_parsing() {

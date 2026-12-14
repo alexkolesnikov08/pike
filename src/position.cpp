@@ -341,6 +341,16 @@ std::string Position::fen() const {
     return out;
 }
 
+std::vector<Key> Position::key_history() const {
+    std::vector<Key> keys;
+    keys.reserve(states_.size() + 1);
+    for (const StateInfo& state : states_) {
+        keys.push_back(state.key);
+    }
+    keys.push_back(key_);
+    return keys;
+}
+
 Key Position::compute_key() const {
     Key k = 0;
     for (Square s = SQ_A1; s <= SQ_H8; ++s) {

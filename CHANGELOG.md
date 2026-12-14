@@ -8,6 +8,12 @@
 - P2 baseline: PeSTO-оценка (материал, PST, tapered mg/eg, tempo, пара слонов), negamax/alpha-beta, quiescence, MVV-LVA, iterative deepening, UCI `info` с depth/score/nodes/time/pv.
 - Простейший бюджет времени для `go wtime/btime`; `go depth/nodes/movetime/infinite` работают.
 
+### Исправлено
+- PeSTO PST перевёрнуты: белые используют `sq ^ 56`, чёрные — `sq`. До этого движок играл с инвертированной доской.
+- Поиск видит повторения, 50-ходовое правило и недостаточный материал; добавлена конверсия KQK/KRK/KBNK/KPK.
+- `go infinite` не печатает `bestmove` до `stop`; лимит `go nodes` проверяется на каждом узле; счётчики узлов не дублируются.
+- Бюджет времени учитывает `movestogo`, оставляет запас на GUI и не тратит 10 мс при почти нулевом остатке; проверка дедлайна чаще. Атомики `stop`/`suppress_bestmove` упорядочены.
+
 ## [0.1.0] - 2026-12-14
 
 ### Документы
