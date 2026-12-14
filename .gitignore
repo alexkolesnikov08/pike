@@ -1,0 +1,11 @@
+build/ cmake-build-*/ CMakeCache.txt CMakeFiles/
+*.o *.a *.so *.dylib
+bench*.log
+.venv/ __pycache__/ *.pyc
+*.pgn *.epd *.bin *.nnue
+nets/ datasets/ *.pt *.onnx
+fastchess/ ordo fastchess.exe anchors.csv
+results/
+.DS_Store Thumbs.db
+.vscode/ .idea/
+*.dSYM/

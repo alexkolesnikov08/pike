@@ -4,7 +4,7 @@
 **Дата:** 2026-12-14
 **Цель:** UCI-движок на C++20, 2300+ на 3+2 — хорошо, 2550+-50 — отлично, один поток.
 **База:** SF11 как старт классики. SF19 — только учитель.
-**Ресурсы:** CPU — игра, Mac GPU — локальные опыты, Kaggle 2xT4 через kaggle-cli — серьёзная учёба сети.
+**Ресурсы:** CPU — игра, Mac GPU — опыты, Kaggle 2xT4 через kaggle-cli — учёба сети.
 **Лицензия:** GPLv3. **Время:** без лимита.
 
 ---
@@ -24,10 +24,10 @@
 ## 2. Железо и платформа
 
 - Игра — CPU. macOS arm64 (dev), Linux x86-64 (релиз).
-- Учёба сети — Mac GPU или внешняя GPU. NPU — отдельный проект.
+- Учёба сети — Kaggle 2xT4. Mac GPU — локальные опыты. NPU — отдельный проект.
 - C++20, CMake, Ninja. Bitboards, magic, make/unmake, Zobrist.
 - Поиск: negamax/PVS, ID, TT, quiescence, null-move, LMR, aspiration, время.
-- Оценка: классика → value-сеть → реранкер.
+- Оценка: классика → оценщик → реранкер.
 - UCI: `uci`, `isready`, `position`, `go`, `stop`, `quit`, `bench`, `perft`. Поиск в отдельном потоке.
 
 ---
@@ -40,9 +40,9 @@
 | P1 Стенд | Рейтинги повторяются, лестница монотонна | — |
 | P2 Baseline | Alpha-beta + классика, 1000 партий без падений | 1500–1800 |
 | P3 Сила | TT, ordering, резалки, время, тюнинг | 2000–2300 |
-| P4 Сеть | Value-дистиллят SF19 d12 | 2400–2500+ |
+| P4 Сеть | Оценщик-дистиллят SF19 d12 | 2400–2500+ |
 | P5 Реранкер | Beam-5, 30→5, флаги, без потери тактики | держит 2500 на 3+2 |
-| P6 Релиз | Сборки, доки, CCRL/Lichess | 2550+-50 |
+| P6 Релиз | Сборки, доки, внешняя оценка | шкала из цели |
 
 ### P0. Фундамент
 
@@ -54,37 +54,41 @@
 
 Делаем: fastchess (pinned), Ordo, якоря TSCP + SF@nodes + Senpai, книги 8moves_v3 + UHO, скрипты, отчёт.
 
-Гейт: лестница монотонна, повтор в пределах ±2σ, 0 crashes у якорей.
+Гейт: лестница прямыми матчами соседей монотонна, везде `-repeat`, без `-recover`, SHA256/seed/bounds до старта, имена PGN равны anchors.csv, no-op тест проходит, повтор в пределах ±2σ, SPRT решает только GO/NO-GO, цифру берём из fixed-N.
 
 ### P2. Baseline
 
-Делаем: negamax, ID, quiescence, MVV-LVA, eval material+PST+пешки+tempo, draw detection.
+Делаем: negamax, ID, quiescence, MVV-LVA. Оценка: PeSTO-only mg/eg + tempo + пара слонов. King safety только shelter/storm из pawns.cpp. Trace по Trace::Term + тест симметрии.
 
-Гейт: >90% против TSCP, 1500–1800 в гаунтлете, forfeits <0,5%.
+Порядок из SF11: `Material::probe` → `psq_score` → `Pawns::probe` → `Evaluation::value`: pieces → mobility → king/threats/passed/space → initiative. Endgame — отдельно.
+
+Гейт: >90% против TSCP, 1500–1800 в гаунтлете. Тактика 300–500 позиций держится. Forfeits из P2 убираем — время только в P3.
 
 ### P3. Сила
 
-Делаем: TT, PVS, aspiration, null-move, LMR, futility, extensions, killer/history/countermove, SEE, time management, SPSA.
+Порядок внедрения: TT → PVS + killers/history → aspiration root d≥5 ±25cp → check ext +1 → NMP R=2 d≥3 → futility d1 300cp → LMR `1+ln(d)*ln(i)/2` → razoring/IID в конце. SEE делит взятия. Staged + countermove последним. TM после стабильного поиска. SPSA после TM, bulk на 10+0.1.
 
-Гейт: +200–400 Elo к P2, тактика без просадки >2%.
+Гейт: +200–400 Elo к P2, тактика без просадки за пределами 95% CI. Бюджеты: SPSA 8–12k + валидация SPRT кап 20k.
 
 ### P4. Сеть
 
-Делаем: датасет 1–5M, teacher SF19 d12, архитектура 768→256→32→1, scalar-инференс, fallback на классику.
+Делаем: smoke 10–50M для пайплайна, рабочий 200M–1B в chunk-binpack, epoch ~100M. Источники: UHO/DFRC/noob_3moves + SF self-play, затем retrain на Lc0-mix. Фильтры: early/random/smart skipping, TB-rescore, маты исключить. Val — отдельный binpack. Дедуп + проверка транспозиций.
 
-Гейт: MAE <150 cp, overhead <10% NPS, +100–250 Elo к P3.
+Архитектура: HalfKA два аккумулятора `768x2 → 256x2 → 32 → 1`, CReLU. Храним score + result + ply + move. Loss — WDL с lambda. Квант QA255/QB64/SCALE400. Scalar-инференс, сверка Python↔C на 100 FEN. NEON только после accept скаляра. Fallback на классику. Smoke 1M — только проверка кода, не гейт силы.
+
+Гейт: val WDL-loss падает, MAE с клипом ≤1500 — только диагностика, прирост только через SPRT/гаунтлет. Внешний guardrail — ChessBench test + puzzles.
 
 ### P5. Реранкер
 
-Делаем: метки bestmove SF19 d12, отбор 30→5, blending с history, флаги, разбор потерь.
+Делаем: метки bestmove SF19 d12, отбор 5 только среди тихих, blending с history, флаги, разбор потерь.
 
-Гейт: top-1 35–40%, top-3 65–70%, тактика −3% макс., иначе откат.
+Гейт: top-1 35–40%, top-3 65–70%, тактика n≥1000 без выхода за 95% CI, иначе откат.
 
 ### P6. Релиз
 
-Делаем: сборки macOS/Linux, README, LICENSE, bench-подпись, 10k партий.
+Делаем: сборки macOS/Linux, README, LICENSE, bench-подпись в CHANGELOG, 10k партий.
 
-Гейт: 0 падений, forfeits <0,1%, внешняя оценка в цели.
+Гейт: 0 падений на 10k, forfeits 0 на ~3000 3+2 и приёмка 3+0 без `-recover` + timeleft/latency, bench-подпись в коммите.
 
 ---
 
@@ -116,8 +120,8 @@
 
 ## 6. Дальше
 
-1. Согласовать цель 2550 и бюджет времени.
-2. Зафиксировать план как v1.0.
+1. Шкала зафиксирована: 2300+ — хорошо, 2550+-50 — отлично.
+2. План зафиксирован как 1.0.
 3. P0.1: скелет репо, CMake, CI.
 4. P0.2: board/FEN/Zobrist.
 5. P0.3: movegen + perft.
@@ -129,4 +133,4 @@
 
 - 2026-12-12 — 0.2: фазы, стенд, книги, протоколы.
 - 2026-12-14 — 0.3: цель 2550, SF11 база, CPU/GPU/NPU, beam-5, свои гиперы.
-- 2026-12-14 — 1.0: зафиксирован. Шкала: 2300+ — хорошо, 2550+-50 — отлично. Ресурсы: Kaggle 2xT4.
+- 2026-12-14 — 1.0: зафиксирован. Все 10 правок применены: порядок P3, архитектура x2, P1 гейты, P2 PeSTO-only, P4 объёмы, P6 бюджеты, Kaggle 2xT4.

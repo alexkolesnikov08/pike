@@ -1,73 +1,115 @@
 # Pike — отложенные кукбуки (ждут своего часа)
 
-**Статус:** собрано из 10 фоновых подборок 2026-12-14. Конкретные гиперы НЕ подбираем сейчас — только обзор и ссылки. Открывать по фазам.
-**База:** SF11 классика как старт, свои гиперы позже, цель 2550+-50, блиц 3+2.
+**Статус:** собрано из 10 подборок 2026-12-14. Гиперы не подбираем сейчас. Открывать только когда фаза началась.
+**Пины:** SF11 tag `sf_11` (`c3483fa`, 2020-01-18). Учитель SF19 — pin commit + net в журнал датасета. Книги — pin commit + SHA256.
+
+Оглавление: P0 → P1 → P2 → P2-P3 → P3 → P4.
 
 ---
 
-## P0 — с чего начать писать (когда будешь готов к коду)
-- CPW Getting Started — карта board→perft→UCI→search/eval
-- Billy Levin — человеческое оглавление
-- BBC Bitboard in C (maksimKorzh) — главный кандидат: bitboards+magic+perft+UCI+negamax→PVS/LMR/NMP/TT, ~1950-2090 Elo. Минус: copy/make вместо make/unmake
-- Vice/Bluefever 107 видео — медленно, mailbox-доска, брать идеи поиска
-- TSCP 2248 строк — только чтение, форкать нельзя, у нас это якорь P1
-- Форк проще SF11 если надо: Ethereal ≤12.75, Berserk ≤5 (оба C, до-NNUE)
-- Правило: учиться по BBC/Vice и писать своё; форкать ради рейтинга — Ethereal/Berserk, но без P4 до 2550 не дотянут
+## P0 — с чего начать писать
 
-## P0-P3 — кодовые оптимизации (переносим как знание, не цифры)
-- Fancy magic bitboards + `pop_lsb`, пешечные атаки branchless
-- Кольцо StateInfo[512], ход 16 бит, movelist на стеке 256, ноль аллокаций в поиске
-- Инкремент: key/pawnKey/materialKey/psq в make/unmake
-- TT: prefetch из do_move, кластер 32 байта, индекс Lemire `mul_hi`, не `%`
-- Pawn/material кеш по уже готовым ключам
-- Упакованный Score mg+eg в int32, одна интерполяция по фазе
-- arm64: нет PEXT — только magic; `popcount/ctz` из builtin; cache line 128; Hash 32-64 МБ (больше — своп и просадка NPS)
-- Сборка: dev `-O3 -flto -march=native`, релиз macOS `-march=armv8.2-a+dotprod`, Linux `x86-64-v3` + AVX2 TU с dispatch. Universal binary не нужен. Мерить NPS медианой 5-20 + чередование A/B, поток high QoS
-
-## P2 — оценка (упрощаем на старте)
-- Начать с PeSTO-only (mg/eg PST, фаза 0..24), + tempo + пара слонов. Без хешей/imbalance/threats/space
-- King safety только shield + tropism, формулу kingDanger с квадратом не трогать до P3
-- Дальше вырезать из SF11 только doubled/isolated/backward/passed (`psqt.cpp`, `pawns.cpp`, `evaluate.cpp::value` как порядок пайплайна)
-- Сразу trace по терминам + тест симметрии (перевёрнутая = минус тот же счёт)
-- Ссылки: SF11 evaluate/psqt/pawns/material, CPW Tapered/PST/Pawn Structure/King Safety, Rustic tapering, Simplified Evaluation (значения не мешать с другими терминами)
-
-## P2-P3 — ordering (порядок внедрения)
-1. pick_next + MVV-LVA + промоушены (P2)
-2. Killers 2/ply + history [side][from][to] (самый выигрыш на тихих)
-3. SEE swap (делит взятия, те же пороги в qsearch)
-4. TT-move первой стадией (как TT готова)
-5. Staged (тихие не генерим пока ранние не исчерпаны) + countermove
-- Не совать взятия в killers/history, не класть PST в SEE
-- Проверка: unit CPW трейсы, bench узлы/time-to-depth/EBF, счётчики cutoff на 1-м ходе >70-90%, каждый шаг отдельным SPRT + tactics guardrail
-
-## P2-P3 — резалки (порядок внедрения)
-0. P2: negamax fail-soft + ID + qsearch
-1. TT → 2. PVS + killers/history → 3. Aspiration root d≥5 → 4. Check ext +1 до pruning → 5. Null-move → 6. Futility d1 только тихие → 7. LMR → 8. Razoring/IID в конце
-- Ловушки: NMP/LMR/futility на PV и в шахе, двойной null, забытый hash-swap, LMR по взятиям
-- Стартовые учебные (не тюненые, ждут P3): PVS null-window, Asp ±25cp, ext +1, NMP R=2 d≥3, Fut d1 300cp, Razor 300cp d≤3, LMR `1+ln(d)*ln(i)/2`. Взрослые Berserk (ASP 9cp, NMP 4+0.38*d) — только ориентир под NNUE
-
-## P1 — стенд (когда будешь готов мерить)
-- fastchess man, Stockfish Running Fastchess, Hammer SPRT guide, Dogeystamp Elo/SPRT, CPW SPRT, vdBergh pentanomial, Ordo, official-stockfish/books
-- Формула CI `681/sqrt(n)`: 1000→±22, 2000→±15, 4000→±11. SPRT [0,5] эффект 14 Elo за ~4k, эффект 5 — десятки тысяч
-- Команды smoke/SPRT/gauntlet/ordo — лежат в исходном отчёте субагента testing, брать оттуда целиком
-- Чеклист: SHA256/seed/bounds до старта, везде -repeat, лестница прямыми матчами соседей, no-op тест, без -recover, имена PGN=anchors.csv, SPRT решает GO/NO-GO, цифру брать из fixed-N
-
-## P3 — тюнинг (только после калибровки P1, bulk на 10+0.1)
-- Гайды: OpenBench SPSA, fairy-stockfish/spsa, Fishtest first test, CPW SPSA, chess-tuning-tools FAQ
-- Рецепт 10ч: smoke 200 игр → SPSA 10 парам. ~8-12k игр → валидация SPRT кап 20k → санити 3+2 + tactics
-- Первые 10 (только search): LMR base/coeff, NMP base, futility d1, SEE-threshold, qsearch delta, aspiration window, move-count, ProbCut, singular margin. Eval-веса — в Texel/NNUE, не в SPSA
-- Не перетюнить: не >15 парам. сразу, poisoned чинить скейлом x10, не подглядывать, валидация на другом seed+UHO+внешний гаунтлет, bulk на 10+0.1
-
-## P3 — время (после стабильного поиска)
-- База CPW `base/20+inc/2`, soft между итерациями, hard внутри каждые 1024 узла
-- Структура из SF timeman.cpp (optimum/maximum `0.81*rem-ov`), instability из search.cpp, замеры Psion (итерация ~15x, после 40% soft не начинать, fail-low до hard)
-- Стартовая формула soft/hard + panic rem<1с — в отчёте time-management, брать оттуда
-- Practicality только после стабильного TM, кандидаты best-20cp (до -40cp), мерить forfeits без -recover timeleft/latency, цель <0.1%, приёмка 3+0 ~3000 с нулём
-
-## P4 — дистилляция (после выжатой классики)
-- Читать: Dogeystamp 6 → CPW NNUE → SF NNUE docs (§Accumulator/Quantization) → nnue-pytorch wiki → binpack спека → Kai Chung zero-bootstrap
-- Пайплайн: SF19 depth12 1-5M от своей книги, метка только cp, split по партиям; признаки 768 без HalfKP `768→256x2→32→1` CReLU; loss в WDL; MAE<150; smoke 1M на CPU, серьёзное на внешней GPU; экспорт свой int16 QA255/QB64/SCALE400; C-инференс аккумулятор int32 add/sub 2-4 фичи, сверка Python↔C на 100 FEN; NEON только после accept скаляра
-- Не тратить время: HalfKP/buckets/threats, свой парсер с нуля, миллиарды позиций, NEON сразу, policy/time-aware в первой сети
+- [CPW Getting Started](https://www.chessprogramming.org/Getting_Started) — карта board→perft→UCI→search/eval (зеркало recovery, read-only).
+- [Billy Levin](https://billylevin.dev/posts/chess-engine-programming) — человеческое оглавление.
+- [BBC Bitboard in C](https://github.com/maksimKorzh/bbc) — главный кандидат: bitboards + magic + perft + UCI + negamax→PVS/LMR/NMP/TT, ~1950–2090 Elo. Минус: copy/make вместо make/unmake.
+- [Vice / Bluefever](https://github.com/bluefeversoft/vice) — медленно, mailbox-доска, брать идеи поиска. Код MIT.
+- TSCP — только чтение, форкать нельзя. У нас это якорь P1 (~1700).
+- Форк проще SF11 если надо: Ethereal ≤12.75, Berserk ≤5 (оба C, до-NNUE; pin commit SHA в журнал).
 
 ---
-*Открывать этот файл только когда фаза реально началась. До тех пор — обзор сверху, не цифры.*
+
+## P1 — стенд
+
+Книги и якоря не дублируем — см. `ROADMAP.md` (8moves_v3 + UHO, TSCP/SF@nodes/Senpai). Здесь только команды.
+
+- [fastchess man](https://github.com/Disservin/fastchess/blob/master/man.md) — ветка `master`, не `main`. Пин: `fastchess --version` в журнал.
+- [Stockfish Running Fastchess](https://official-stockfish.github.io/docs/fishtest-wiki/Running-Fastchess.html) — fishtest-эквивалент adjudication.
+- [Hammer SPRT](https://dannyhammer.github.io/engine-testing-guide/sprt.html) — ввод: `[0,10]` для слабых, `[0,5]` для сильных, границы ±2.944.
+- [CPW SPRT канонический](https://www.chessprogramming.org/Sequential_Probability_Ratio_Test) — формулы LLR, почему pentanomial.
+- [vdBergh pentanomial](https://github.com/vdBergh/pentanomial) — симулятор, penta быстрее триномиальной на ~20%.
+- [Ordo](https://github.com/michiguel/Ordo) — `-y` loose anchors, `-s` симуляции. Имя в CSV равно имени в PGN побуквенно.
+- [official-stockfish/books](https://github.com/official-stockfish/books) — источник книг, pin по commit + SHA256.
+
+Чеклист: SHA256/seed/bounds до старта, везде `-repeat`, без `-recover`, no-op тест, повтор в ±2σ, SPRT решает GO/NO-GO, цифру берём из fixed-N.
+
+---
+
+## P2 — оценка
+
+- SF11: [evaluate.cpp](https://github.com/official-stockfish/Stockfish/blob/sf_11/src/evaluate.cpp) (`Evaluation<T>::value()` наружу `Eval::evaluate()`), [psqt.cpp](https://github.com/official-stockfish/Stockfish/blob/sf_11/src/psqt.cpp), [pawns.cpp](https://github.com/official-stockfish/Stockfish/blob/sf_11/src/pawns.cpp), [material.cpp](https://github.com/official-stockfish/Stockfish/blob/sf_11/src/material.cpp).
+- Порядок: `Material::probe` → `psq_score` → `Pawns::probe` → `value()`: pieces → mobility → king/threats/passed/space → initiative. Endgame — отдельно.
+- [CPW Tapered Eval](https://www.chessprogramming.org/Tapered_Eval) — формула, фаза 0..24 у SF/PeSTO (у Fruit /256, не перепутать).
+- [CPW PeSTO](https://www.chessprogramming.org/PeSTO%27s_Evaluation_Function) — минимальный tapered eval, старт P2.
+- [CPW Pawn Structure](https://www.chessprogramming.org/Pawn_Structure) — Isolated/Doubled/Backward + Connected/WeakLever, кеш hit >95%.
+- King safety: только shelter/storm из pawns.cpp (`ShelterStrength`, `UnblockedStorm`). Tropism — другой термин, не мешать.
+- Passed: флаг в pawns.cpp, очки в `evaluate.cpp::passed()` (PassedRank + proximity).
+- Trace строго по Trace::Term: MATERIAL, IMBALANCE, MOBILITY, THREAT, PASSED, SPACE, TOTAL.
+
+---
+
+## P2-P3 — ordering
+
+1. `pick_next` + MVV-LVA + промоушены (P2).
+2. Killers 2/ply + history (самый выигрыш на тихих).
+3. [CPW SEE Swap](https://www.chessprogramming.org/SEE_-_The_Swap_Algorithm) — делит взятия, те же пороги в qsearch.
+4. TT-move первой стадией (как TT готова).
+5. Staged + countermove последним.
+- [CPW Move Ordering](https://www.chessprogramming.org/Move_Ordering) — канонический порядок.
+- [SF movepick.cpp](https://github.com/official-stockfish/Stockfish/blob/master/src/movepick.cpp) — эталон стадий, не копировать (GPL).
+- Не совать взятия в killers/history, не класть PST в SEE.
+
+---
+
+## P2-P3 — резалки
+
+Порядок: TT → PVS + killers → aspiration root d≥5 → check ext +1 → NMP R=2 d≥3 → futility d1 300cp → LMR → razoring/IID.
+
+- [CPW PVS](https://www.chessprogramming.org/Principal_Visual_Search) / [Aspiration](https://www.chessprogramming.org/Aspiration_Windows) / [Null Move](https://www.chessprogramming.org/Null_Move_Pruning) / [LMR](https://www.chessprogramming.org/Late_Move_Reductions) / [Futility](https://www.chessprogramming.org/Futility_Pruning) / [Razoring](https://www.chessprogramming.org/Razoring)
+- Ловушки: NMP/LMR/futility на PV и в шахе, двойной null, забытый hash-swap, LMR по взятиям.
+- Взрослые Berserk (ASP 9cp, NMP 4+0.38*d) — только ориентир под NNUE.
+
+---
+
+## P3 — код и тюнинг
+
+Код (переносим как знание):
+- Magic + `pop_lsb`, пешечные атаки branchless.
+- Кольцо StateInfo[512], ход 16 бит, movelist на стеке, ноль аллокаций.
+- TT: prefetch из do_move, кластер 32 байта, индекс Lemire.
+- Pawn/material кеш по готовым ключам.
+- Score mg+eg в int32.
+- arm64: только magic, cache line 128, Hash 32–64 МБ.
+
+Тюнинг (после калибровки P1, bulk на 10+0.1):
+- [OpenBench SPSA](https://github.com/AndyGrant/OpenBench/wiki/SPSA-Tuning-Workloads) — `C_end = диапазон/20`.
+- [fairy-stockfish/spsa](https://github.com/fairy-stockfish/spsa) — готовый тюнер.
+- [Fishtest first test](https://official-stockfish.github.io/docs/fishtest-wiki/Creating-my-first-test.html) — диагностика «не двигается → ck мал».
+- Первые 10: LMR base/coeff, NMP base, futility d1, SEE-threshold, qsearch delta, aspiration, move-count, ProbCut, singular margin. Eval-веса — в NNUE, не в SPSA.
+- Рецепт 10ч: smoke 200 → SPSA 8–12k → валидация SPRT кап 20k → санити 3+2 + tactics.
+
+---
+
+## P3 — время
+
+- [CPW Time Management](https://www.chessprogramming.org/Time_Management) — `base/20 + inc/2`, soft между итерациями, hard внутри.
+- [SF timeman.cpp](https://github.com/official-stockfish/Stockfish/blob/master/src/timeman.cpp) — optimum/maximum, `0.81*rem-overhead`.
+- Формула старта: `soft0 = usable/div + inc/2`, `hard = min(3*soft0, 0.81*rem-ov)`. Soft только между итерациями, hard каждые 1024 узла. Новую итерацию не начинать при `elapsed > 50% soft`.
+- Panic: резать soft, fail-low доводить до hard. Pressure: держать напряжение.
+- Мерить: парные без `-recover`, `timeleft/latency`, цель 0 на ~3000 3+0. Overhead ≥ p99 latency. Minimum 20 мс.
+
+---
+
+## P4 — дистилляция
+
+- [DogeyStamp 6](https://www.dogeystamp.com/chess6) — вход с нуля: PST → NNUE 768, аккумулятор, WDL.
+- [CPW NNUE](https://www.chessprogramming.org/NNUE) — справочник с C-кодом базы 768.
+- [SF NNUE docs](https://official-stockfish.github.io/docs/nnue-pytorch-wiki/docs/nnue.html) — §Accumulator, §Quantization.
+- [nnue-pytorch (official, не glinscott)](https://github.com/official-stockfish/nnue-pytorch) — тренер, smoke на 1M.
+- [binpack spec](https://github.com/official-stockfish/Stockfish/blob/tools/docs/binpack.md) — stem 32 байта: score/ply/result/move.
+- [Kai Chung zero-bootstrap](https://kaichung.dev/blog/posts/zero-bootstrap-nnue) — дисциплина SPRT.
+- Пайплайн: SF19 depth12, smoke 10–50M, рабочий 200M–1B, epoch ~100M. Источники UHO/DFRC + self-play, затем retrain на Lc0-mix. Фильтры skipping, TB-rescore. Val отдельный. Архитектура HalfKA `768x2→256x2→32→1`. Loss WDL с lambda. QA255/QB64/SCALE400. C-инференс scalar, сверка на 100 FEN. NEON после accept.
+- Внешний guardrail: ChessBench test + puzzles.csv. Масштаб: test80 binpacks как референс.
+- Не тратить время: HalfKP/buckets сразу, свой парсер с нуля, миллиарды на старте, NEON сразу, policy/time-aware в первой сети.
+
+---
+*Открывать только когда фаза реально началась.*
