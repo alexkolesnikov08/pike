@@ -195,6 +195,12 @@ bool Position::parse_fen(std::string_view fen) {
     if (pieces(PAWN) & (Rank1BB | Rank8BB)) {
         return false;
     }
+    // Невозможный материал: не больше 8 пешек и 16 фигур на сторону.
+    for (const Color c : {WHITE, BLACK}) {
+        if (popcount(pieces(c, PAWN)) > 8 || popcount(pieces(c)) > 16) {
+            return false;
+        }
+    }
 
     if (side_text == "w") {
         side_ = WHITE;

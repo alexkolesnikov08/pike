@@ -140,6 +140,8 @@ void test_fen() {
         "k7/8/8/8/8/8/8/R3K3 w - - 0 1",
         "8/8/8/8/8/8/3k4/3K4 w - - 0 1",
         "4k3/4p3/8/3PpP2/8/8/8/4K3 w - e6 0 1",
+        "1qqqqqq1/q6q/2q4q/q6q/R1q4q/q6q/Rq4rB/kq1qqqbK b - - 0 1",
+        "4k3/ppppppppp/8/8/8/8/PPPPPPPP/4K3 w - - 0 1",
     };
     for (const char* f : bad_fens) {
         Position pos;
@@ -196,7 +198,7 @@ void test_zobrist_and_undo() {
     CHECK(no_ep.set("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"));
     CHECK(no_capture.key() == no_ep.key());
 
-    CHECK(capture.set("rnbqkbnr/pppppppp/8/8/3pP3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1"));
+    CHECK(capture.set("rnbqkbnr/ppp1pppp/8/8/3pP3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1"));
     CHECK(capture.key() != no_ep.key());
 
     // Связанная пешка: взятие на проходе нелегально, ключ не должен зависеть

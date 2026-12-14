@@ -3,17 +3,23 @@
 #include "position.h"
 
 #include <cassert>
+#include <cstdlib>
 
 namespace pike {
 
 struct MoveList {
-    static constexpr int kMaxMoves = 256;
+    // Даже на позиции с 16 фигурами и 8 пешками псевдолегальных ходов
+    // заведомо меньше 512. Переполнение — баг, а не штатная ситуация.
+    static constexpr int kMaxMoves = 512;
 
     Move moves[kMaxMoves];
     int size = 0;
 
     void add(Move m) {
-        assert(size < kMaxMoves);
+        if (size >= kMaxMoves) {
+            assert(false);
+            std::abort();
+        }
         moves[size++] = m;
     }
 
