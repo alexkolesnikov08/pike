@@ -38,7 +38,9 @@ uv run tools/referee.py --engine ./build/pike --games 20 --jobs 4
 printf 'uci\nisready\nposition startpos\ngo movetime 100\nquit\n' | ./build/pike
 ```
 
-Команды: `uci`, `isready`, `position [startpos|fen ...] [moves ...]`, `go`, `stop`, `quit`, `perft N`, `d`, `bench`.
+Команды: `uci`, `isready`, `position [startpos|fen ...] [moves ...]`, `go`, `stop`, `quit`, `perft N` (глубина 1..6), `d`, `bench`.
+
+`go` понимает `wtime`, `btime`, `winc`, `binc`, `movetime`, `movestogo`, `depth`, `nodes`, `infinite`. Ponder не рекламируется и не поддерживается. `setoption` и `ucinewgame` принимаются как no-op.
 
 `bench` в P0 считает perft-набор. Подпись: `Nodes searched : 4900724`.
 

@@ -39,7 +39,7 @@ class Engine:
             text=True,
             bufsize=1,
         )
-        self.queue: queue.Queue[str] = queue.Queue()
+        self.queue: queue.Queue[str | None] = queue.Queue()
         self.stderr_lines: list[str] = []
         threading.Thread(target=self._read_stdout, daemon=True).start()
         threading.Thread(target=self._read_stderr, daemon=True).start()
@@ -48,6 +48,7 @@ class Engine:
         assert self.proc.stdout is not None
         for line in self.proc.stdout:
             self.queue.put(line.rstrip("\n"))
+        self.queue.put(None)
 
     def _read_stderr(self) -> None:
         assert self.proc.stderr is not None
@@ -79,17 +80,23 @@ class Engine:
                 line = self.queue.get(timeout=remaining)
             except queue.Empty:
                 continue
+            if line is None:
+                raise EngineError(
+                    f"engine exited with code {self.proc.returncode}; "
+                    f"stderr={self.stderr_lines!r}"
+                )
             if line.startswith(prefix):
                 return line
             seen.append(line)
 
     def start(self) -> None:
         self.send("uci")
-        self.read_until("uciok", 5.0)
+        # ASan/Debug на CI может строить таблицы магии несколько секунд.
+        self.read_until("uciok", 30.0)
         self.send("isready")
-        self.read_until("readyok", 5.0)
+        self.read_until("readyok", 10.0)
 
-    def quit(self) -> None:
+    def quit(self) -> tuple[int | None, list[str]]:
         try:
             if self.proc.poll() is None:
                 self.send("quit")
@@ -97,6 +104,7 @@ class Engine:
         except (EngineError, subprocess.TimeoutExpired):
             self.proc.kill()
             self.proc.wait(timeout=2.0)
+        return self.proc.returncode, list(self.stderr_lines)
 
     def kill(self) -> None:
         if self.proc.poll() is None:
@@ -181,9 +189,17 @@ def play_game(engine_path: str, game_index: int, args: argparse.Namespace) -> Ga
         result.error = f"game {game_index}: {type(exc).__name__}: {exc}"
         return result
     finally:
+        cleanup_errors: list[str] = []
         for engine in engines:
             if engine is not None:
-                engine.quit()
+                code, stderr_lines = engine.quit()
+                if code != 0:
+                    cleanup_errors.append(f"exit code {code}")
+                if stderr_lines:
+                    cleanup_errors.append(f"stderr={stderr_lines!r}")
+        if cleanup_errors:
+            message = "engine cleanup: " + "; ".join(cleanup_errors)
+            result.error = f"{result.error}; {message}" if result.error else message
 
 
 def main() -> int:
@@ -199,6 +215,12 @@ def main() -> int:
 
     if args.games < 1 or args.jobs < 1:
         parser.error("--games и --jobs должны быть положительными")
+    if args.max_plies < 1:
+        parser.error("--max-plies должен быть положительным")
+    if args.movetime_ms < 0:
+        parser.error("--movetime-ms не может быть отрицательным")
+    if args.timeout <= 0:
+        parser.error("--timeout должен быть положительным")
 
     started = time.monotonic()
     illegal_games = 0

@@ -25,8 +25,10 @@ class Engine:
         )
         self.queue: queue.Queue[str] = queue.Queue()
         self.stderr_lines: list[str] = []
-        threading.Thread(target=self._read_stdout, daemon=True).start()
-        threading.Thread(target=self._read_stderr, daemon=True).start()
+        self.stdout_thread = threading.Thread(target=self._read_stdout, daemon=True)
+        self.stderr_thread = threading.Thread(target=self._read_stderr, daemon=True)
+        self.stdout_thread.start()
+        self.stderr_thread.start()
 
     def _read_stdout(self) -> None:
         assert self.proc.stdout is not None
@@ -62,10 +64,31 @@ class Engine:
         line, _ = self.wait_line(lambda s: s.startswith(prefix), timeout, prefix)
         return line
 
+    def wait_exit(self, timeout: float) -> int:
+        code = self.proc.wait(timeout=timeout)
+        self.stdout_thread.join(timeout=1.0)
+        self.stderr_thread.join(timeout=1.0)
+        return code
+
+    def assert_no_extra_bestmove(self, timeout: float = 0.1) -> None:
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            try:
+                line = self.queue.get(timeout=remaining)
+            except queue.Empty:
+                return
+            if line.startswith("bestmove "):
+                raise AssertionError(f"duplicate bestmove: {line!r}")
+
     def close(self) -> None:
         if self.proc.poll() is None:
             self.proc.kill()
             self.proc.wait(timeout=2)
+        self.stdout_thread.join(timeout=1.0)
+        self.stderr_thread.join(timeout=1.0)
 
 
 def bestmove_predicate(line: str) -> bool:
@@ -80,17 +103,21 @@ def main() -> int:
     engine = Engine(sys.argv[1])
     try:
         engine.send("uci")
-        name = engine.expect_prefix("id name ", 5.0)
+        # ASan/Debug на CI медленно строит магические таблицы.
+        name = engine.expect_prefix("id name ", 30.0)
         assert "Pike" in name, name
-        engine.expect_prefix("uciok", 5.0)
+        engine.expect_prefix("uciok", 30.0)
 
         engine.send("isready")
-        engine.expect_prefix("readyok", 1.0)
+        engine.expect_prefix("readyok", 10.0)
 
         engine.send("position startpos")
         engine.send("perft 3")
-        line, _ = engine.wait_line(lambda s: "nodes 8902" in s, 5.0, "perft 3 = 8902")
+        line, _ = engine.wait_line(lambda s: "nodes 8902" in s, 10.0, "perft 3 = 8902")
         print("perft:", line)
+
+        engine.send("perft 7")
+        engine.wait_line(lambda s: "must be 1..6" in s, 5.0, "perft depth limit")
 
         engine.send("position startpos moves e2e4 e7e5 g1f3")
         engine.send("go movetime 50")
@@ -99,6 +126,7 @@ def main() -> int:
         assert match, f"bad bestmove line: {line!r}"
         assert match.group(1) != "0000", "no move in a playable position"
         print("movetime:", line)
+        engine.assert_no_extra_bestmove()
 
         # stop должен отвечать быстро, в том числе в режиме infinite.
         engine.send("go infinite")
@@ -110,14 +138,23 @@ def main() -> int:
         print(f"stop latency: {latency_ms:.1f} ms ({line})")
         assert MOVE_RE.match(line), line
         assert latency_ms < 100.0, f"stop too slow: {latency_ms:.1f} ms"
+        engine.assert_no_extra_bestmove()
 
         # Нелегальный ход не должен менять позицию и ронять движок.
-        engine.send("position startpos moves e2e5")
-        answer, _ = engine.wait_line(lambda s: "illegal move" in s, 2.0, "illegal move message")
-        assert "e2e5" in answer, answer
+        for bad in ("e2e5", "e2e4x", "e2e4q"):
+            engine.send(f"position startpos moves {bad}")
+            answer, _ = engine.wait_line(lambda s: "illegal move" in s, 2.0, "illegal move message")
+            assert bad in answer, answer
         engine.send("position startpos")
         engine.send("perft 1")
-        engine.wait_line(lambda s: "nodes 20" in s, 2.0, "perft 1 = 20 after rejected move")
+        engine.wait_line(lambda s: "nodes 20" in s, 5.0, "perft 1 = 20 after rejected move")
+
+        # В мате/пате движок обязан отдать bestmove 0000.
+        engine.send("position fen 7k/6Q1/6K1/8/8/8/8/8 b - - 0 1")
+        engine.send("go movetime 1")
+        line, _ = engine.wait_line(bestmove_predicate, 2.0, "bestmove in terminal position")
+        assert line == "bestmove 0000", line
+        engine.assert_no_extra_bestmove()
 
         # FEN + ходы.
         engine.send(
@@ -135,13 +172,27 @@ def main() -> int:
         time.sleep(0.1)
         engine.send("quit")
         try:
-            code = engine.proc.wait(timeout=2.0)
+            code = engine.wait_exit(2.0)
         except subprocess.TimeoutExpired:
             raise AssertionError("engine did not exit on quit during search") from None
         assert code == 0, f"exit code {code}"
-
-        time.sleep(0.05)
         assert not engine.stderr_lines, f"stderr not empty: {engine.stderr_lines!r}"
+
+        # EOF во время поиска: выход без bestmove и без зависания.
+        eof_engine = Engine(sys.argv[1])
+        try:
+            eof_engine.send("uci")
+            eof_engine.expect_prefix("uciok", 30.0)
+            eof_engine.send("go infinite")
+            time.sleep(0.1)
+            assert eof_engine.proc.stdin is not None
+            eof_engine.proc.stdin.close()
+            code = eof_engine.wait_exit(3.0)
+            assert code == 0, f"EOF exit code {code}"
+            eof_engine.assert_no_extra_bestmove(0.2)
+            assert not eof_engine.stderr_lines, f"stderr not empty: {eof_engine.stderr_lines!r}"
+        finally:
+            eof_engine.close()
     finally:
         engine.close()
 

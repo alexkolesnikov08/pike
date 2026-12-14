@@ -27,7 +27,6 @@ class UCI {
         int depth = 0;
         long long nodes = 0;
         bool infinite = false;
-        bool ponder = false;
     };
 
     void send(std::string_view line);
@@ -40,12 +39,15 @@ class UCI {
     void cmd_display();
 
     void start_search(const Limits& limits);
-    void stop_search();
+    // emit_bestmove=false используют quit/EOF и синхронные команды: GUI уже не
+    // ждёт ход, лишний bestmove только ломает протокол.
+    void stop_search(bool emit_bestmove = true);
     static Move pick_random_legal_move(Position& pos, std::mt19937_64& rng);
 
     Position pos_;
     std::thread search_thread_;
     std::atomic<bool> stop_{false};
+    std::atomic<bool> suppress_bestmove_{false};
     std::mutex output_mutex_;
     std::mt19937_64 fallback_rng_;
 };

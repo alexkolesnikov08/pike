@@ -142,7 +142,8 @@ Move UCI::pick_random_legal_move(Position& pos, std::mt19937_64& rng) {
 }
 
 void UCI::start_search(const Limits& limits) {
-    stop_search();
+    stop_search(true);
+    suppress_bestmove_.store(false);
     stop_.store(false);
 
     const Position snapshot = pos_;
@@ -170,12 +171,17 @@ void UCI::start_search(const Limits& limits) {
         std::mt19937_64 rng(std::random_device{}() ^
                             std::uint64_t(Clock::now().time_since_epoch().count()));
         const Move best = pick_random_legal_move(pos, rng);
-        send("bestmove " + move_to_uci(best));
+        if (!suppress_bestmove_.load(std::memory_order_relaxed)) {
+            send("bestmove " + move_to_uci(best));
+        }
     });
 }
 
-void UCI::stop_search() {
+void UCI::stop_search(bool emit_bestmove) {
     if (search_thread_.joinable()) {
+        if (!emit_bestmove) {
+            suppress_bestmove_.store(true, std::memory_order_relaxed);
+        }
         stop_.store(true, std::memory_order_relaxed);
         search_thread_.join();
     }
@@ -188,8 +194,12 @@ void UCI::cmd_go(std::istringstream& is) {
         if (token == "infinite") {
             limits.infinite = true;
         } else if (token == "ponder") {
-            limits.ponder = true;
-        } else {
+            // Ponder не рекламируется и не поддерживается. Не запускаем
+            // бесконечный поиск: GUI не пришлёт ponderhit.
+            send("info string ponder not supported");
+        } else if (token == "wtime" || token == "btime" || token == "winc" || token == "binc" ||
+                   token == "movetime" || token == "movestogo" || token == "depth" ||
+                   token == "nodes" || token == "mate") {
             long long value = 0;
             if (!(is >> value)) {
                 break;
@@ -211,16 +221,22 @@ void UCI::cmd_go(std::istringstream& is) {
             } else if (token == "nodes") {
                 limits.nodes = value;
             }
+        } else {
+            // Неизвестный токен (searchmoves и будущие расширения) не должен
+            // обрывать разбор следующих лимитов.
+            continue;
         }
     }
     start_search(limits);
 }
 
 void UCI::cmd_perft(std::istringstream& is) {
+    stop_search(false);
+
     int depth = 1;
     is >> depth;
-    if (depth < 1 || depth > 10) {
-        send("info string perft depth must be 1..10");
+    if (depth < 1 || depth > 6) {
+        send("info string perft depth must be 1..6 (full perft — pike_tests --full)");
         return;
     }
 
@@ -237,7 +253,7 @@ void UCI::cmd_perft(std::istringstream& is) {
 }
 
 void UCI::cmd_bench() {
-    stop_search();
+    stop_search(false);
 
     const auto start = Clock::now();
     std::uint64_t total = 0;
@@ -281,12 +297,12 @@ void UCI::loop() {
         } else if (token == "position") {
             cmd_position(is);
         } else if (token == "go") {
-            stop_search();
+            stop_search(true);
             cmd_go(is);
         } else if (token == "stop") {
-            stop_search();
+            stop_search(true);
         } else if (token == "quit") {
-            stop_search();
+            stop_search(false);
             break;
         } else if (token == "perft") {
             cmd_perft(is);
@@ -305,7 +321,7 @@ void UCI::loop() {
         }
     }
 
-    stop_search();
+    stop_search(false);
 }
 
 } // namespace pike

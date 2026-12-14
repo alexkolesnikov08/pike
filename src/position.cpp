@@ -135,19 +135,20 @@ bool Position::parse_fen(std::string_view fen) {
     std::string halfmove_text;
     std::string fullmove_text;
 
-    if (!(in >> placement >> side_text >> castling_text >> ep_text)) {
+    if (!(in >> placement >> side_text >> castling_text >> ep_text >> halfmove_text >>
+          fullmove_text)) {
         return false;
     }
 
-    if (in >> halfmove_text) {
-        if (!parse_int(halfmove_text, 0, rule50_)) {
-            return false;
-        }
+    std::string extra;
+    if (in >> extra) {
+        return false;
     }
-    if (in >> fullmove_text) {
-        if (!parse_int(fullmove_text, 1, fullmove_)) {
-            return false;
-        }
+    if (!parse_int(halfmove_text, 0, rule50_)) {
+        return false;
+    }
+    if (!parse_int(fullmove_text, 1, fullmove_)) {
+        return false;
     }
 
     int rank = RANK_8;
@@ -608,9 +609,10 @@ bool Position::is_legal(Move m) {
 }
 
 Move Position::move_from_uci(std::string_view text) const {
-    if (text.size() < 4) {
+    if (text.size() != 4 && text.size() != 5) {
         return MOVE_NONE;
     }
+    const bool has_promotion = text.size() == 5;
 
     const Square from = square_from_string(text.substr(0, 2));
     const Square to = square_from_string(text.substr(2, 2));
@@ -627,38 +629,39 @@ Move Position::move_from_uci(std::string_view text) const {
 
     if (pt == KING && from == relative_square(side_, SQ_E1) &&
         (to == relative_square(side_, SQ_G1) || to == relative_square(side_, SQ_C1))) {
-        return make_castling(from, to);
+        return has_promotion ? MOVE_NONE : make_castling(from, to);
     }
 
     if (pt == PAWN) {
         if (to == ep_ && (PawnAttacks[int(side_)][from] & square_bb(to)) != 0) {
-            return make_en_passant(from, to);
+            return has_promotion ? MOVE_NONE : make_en_passant(from, to);
         }
         if (rank_of(to) == RANK_1 || rank_of(to) == RANK_8) {
+            if (!has_promotion) {
+                return MOVE_NONE;
+            }
             PieceType promo = QUEEN;
-            if (text.size() >= 5) {
-                switch (text[4]) {
-                case 'n':
-                    promo = KNIGHT;
-                    break;
-                case 'b':
-                    promo = BISHOP;
-                    break;
-                case 'r':
-                    promo = ROOK;
-                    break;
-                case 'q':
-                    promo = QUEEN;
-                    break;
-                default:
-                    return MOVE_NONE;
-                }
+            switch (text[4]) {
+            case 'n':
+                promo = KNIGHT;
+                break;
+            case 'b':
+                promo = BISHOP;
+                break;
+            case 'r':
+                promo = ROOK;
+                break;
+            case 'q':
+                promo = QUEEN;
+                break;
+            default:
+                return MOVE_NONE;
             }
             return make_promotion(from, to, promo);
         }
     }
 
-    return pike::make_move(from, to);
+    return has_promotion ? MOVE_NONE : pike::make_move(from, to);
 }
 
 } // namespace pike
