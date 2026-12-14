@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Добавлено
+- P2 baseline: PeSTO-оценка (материал, PST, tapered mg/eg, tempo, пара слонов), negamax/alpha-beta, quiescence, MVV-LVA, iterative deepening, UCI `info` с depth/score/nodes/time/pv.
+- Простейший бюджет времени для `go wtime/btime`; `go depth/nodes/movetime/infinite` работают.
+
 ## [0.1.0] - 2026-12-14
 
 ### Документы

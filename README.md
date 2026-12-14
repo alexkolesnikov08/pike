@@ -2,7 +2,7 @@
 
 UCI-движок без внешних зависимостей. Цель: 2300+ Elo на 3+2 в один поток — хорошо, 2550±50 — отлично.
 
-Статус: P0 (фундамент). Доска, FEN, Zobrist, make/unmake, генерация ходов, perft, UCI-скелет со случайным выбором хода. Поиска и оценки ещё нет.
+Статус: P0 закрыт. P2 baseline в работе: доска, FEN, Zobrist, make/unmake, генерация ходов, perft, UCI, negamax/alpha-beta с quiescence, MVV-LVA, PeSTO-оценка. Сети и реранкера ещё нет.
 
 ## Сборка
 
@@ -40,7 +40,7 @@ printf 'uci\nisready\nposition startpos\ngo movetime 100\nquit\n' | ./build/pike
 
 Команды: `uci`, `isready`, `position [startpos|fen ...] [moves ...]`, `go`, `stop`, `quit`, `perft N` (глубина 1..6), `d`, `bench`.
 
-`go` понимает `wtime`, `btime`, `winc`, `binc`, `movetime`, `movestogo`, `depth`, `nodes`, `infinite`. Ponder не рекламируется и не поддерживается. `setoption` и `ucinewgame` принимаются как no-op.
+`go` понимает `wtime`, `btime`, `winc`, `binc`, `movetime`, `movestogo`, `depth`, `nodes`, `infinite`. В P2 бюджет времени грубый, полноценный time management — в P3. Ponder не рекламируется и не поддерживается. `setoption` и `ucinewgame` принимаются как no-op.
 
 `bench` в P0 считает perft-набор. Подпись: `Nodes searched : 4900724`.
 

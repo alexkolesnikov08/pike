@@ -4,7 +4,6 @@
 
 #include <atomic>
 #include <mutex>
-#include <random>
 #include <sstream>
 #include <string_view>
 #include <thread>
@@ -42,14 +41,12 @@ class UCI {
     // emit_bestmove=false используют quit/EOF и синхронные команды: GUI уже не
     // ждёт ход, лишний bestmove только ломает протокол.
     void stop_search(bool emit_bestmove = true);
-    static Move pick_random_legal_move(Position& pos, std::mt19937_64& rng);
 
     Position pos_;
     std::thread search_thread_;
     std::atomic<bool> stop_{false};
     std::atomic<bool> suppress_bestmove_{false};
     std::mutex output_mutex_;
-    std::mt19937_64 fallback_rng_;
 };
 
 } // namespace pike

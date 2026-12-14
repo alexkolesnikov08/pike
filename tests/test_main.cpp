@@ -1,7 +1,9 @@
 #include "bitboard.h"
+#include "eval.h"
 #include "movegen.h"
 #include "perft.h"
 #include "position.h"
+#include "search.h"
 #include "zobrist.h"
 
 #include <chrono>
@@ -219,6 +221,43 @@ void test_zobrist_and_undo() {
     CHECK(free_ep.key() != free_no_ep.key());
 }
 
+void test_search() {
+    Position pos;
+    CHECK(pos.set(START_FEN));
+    CHECK(evaluate(pos) == 10);
+    CHECK(pos.set("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1"));
+    CHECK(evaluate(pos) == 10); // tempo для стороны, которая ходит
+
+    CHECK(pos.set(START_FEN));
+    SearchLimits limits;
+    limits.depth = 3;
+    std::atomic<bool> stop{false};
+    const SearchResult opening = search(pos, limits, stop);
+    CHECK(opening.best != MOVE_NONE);
+    CHECK(opening.nodes > 0);
+    CHECK(pos.is_legal(opening.best));
+
+    // Мат в один: Qb8#.
+    CHECK(pos.set("7k/8/6K1/8/8/8/8/1Q6 w - - 0 1"));
+    limits.depth = 2;
+    const SearchResult mate = search(pos, limits, stop);
+    CHECK(mate.best == make_move(SQ_B1, SQ_B8));
+    CHECK(mate.score > 30000);
+
+    // Пат: ходов нет, оценка 0.
+    CHECK(pos.set("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1"));
+    const SearchResult stalemate = search(pos, limits, stop);
+    CHECK(stalemate.best == MOVE_NONE);
+    CHECK(stalemate.score == 0);
+
+    // Заранее взведённый stop: поиск обязан вернуть легальный ход, а не 0.
+    CHECK(pos.set(START_FEN));
+    std::atomic<bool> already_stopped{true};
+    const SearchResult stopped = search(pos, limits, already_stopped);
+    CHECK(stopped.best != MOVE_NONE);
+    CHECK(pos.is_legal(stopped.best));
+}
+
 void test_move_parsing() {
     Position pos;
 
@@ -313,6 +352,7 @@ int main(int argc, char** argv) {
         test_fen();
         test_zobrist_and_undo();
         test_move_parsing();
+        test_search();
         run_perft_cases(kQuickPerft, sizeof(kQuickPerft) / sizeof(kQuickPerft[0]));
         run_perft_cases(kFullPerft, sizeof(kFullPerft) / sizeof(kFullPerft[0]));
     } else if (quick_only) {
@@ -322,6 +362,7 @@ int main(int argc, char** argv) {
         test_fen();
         test_zobrist_and_undo();
         test_move_parsing();
+        test_search();
         run_perft_cases(kQuickPerft, sizeof(kQuickPerft) / sizeof(kQuickPerft[0]));
     }
 

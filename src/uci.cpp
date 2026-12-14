@@ -1,9 +1,12 @@
 #include "bitboard.h"
 #include "movegen.h"
 #include "perft.h"
+#include "search.h"
 #include "uci.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <iostream>
 #include <sstream>
 #include <vector>
@@ -36,7 +39,7 @@ long long elapsed_ms(Clock::time_point start) {
 
 } // namespace
 
-UCI::UCI() : fallback_rng_(std::random_device{}()) {}
+UCI::UCI() = default;
 
 void UCI::send(std::string_view line) {
     std::lock_guard<std::mutex> lock(output_mutex_);
@@ -122,25 +125,6 @@ void UCI::cmd_position(std::istringstream& is) {
     pos_ = std::move(next);
 }
 
-Move UCI::pick_random_legal_move(Position& pos, std::mt19937_64& rng) {
-    MoveList list;
-    generate_pseudo_legal(pos, list);
-
-    std::vector<Move> legal;
-    legal.reserve(static_cast<std::size_t>(list.size));
-    for (int i = 0; i < list.size; ++i) {
-        if (pos.is_legal(list.moves[i])) {
-            legal.push_back(list.moves[i]);
-        }
-    }
-    if (legal.empty()) {
-        return MOVE_NONE;
-    }
-
-    std::uniform_int_distribution<std::size_t> dist(0, legal.size() - 1);
-    return legal[dist(rng)];
-}
-
 void UCI::start_search(const Limits& limits) {
     stop_search(true);
     suppress_bestmove_.store(false);
@@ -148,32 +132,54 @@ void UCI::start_search(const Limits& limits) {
 
     const Position snapshot = pos_;
     search_thread_ = std::thread([this, snapshot, limits]() {
-        Position pos = snapshot;
+        SearchLimits search_limits;
+        search_limits.depth = limits.depth;
+        search_limits.nodes = limits.nodes;
+        search_limits.movetime = limits.movetime;
+        search_limits.infinite = limits.infinite;
 
-        long long think_ms = 0;
-        if (limits.movetime >= 0) {
-            // P0: случайный ходок, но movetime клиента уважаем.
-            think_ms = limits.movetime;
-        } else if (limits.wtime >= 0 || limits.btime >= 0) {
-            think_ms = 1;
+        // P2: грубый бюджет до полноценного time management. Не даём
+        // просрочить партию в 3+0 из-за отсутствия soft/hard.
+        if (!search_limits.infinite && search_limits.movetime < 0 && search_limits.depth <= 0 &&
+            search_limits.nodes <= 0) {
+            const Color us = snapshot.side_to_move();
+            const long long remaining = us == WHITE ? limits.wtime : limits.btime;
+            const long long increment = us == WHITE ? limits.winc : limits.binc;
+            if (remaining >= 0) {
+                long long budget = remaining / 20 + increment / 2;
+                budget = std::max(10LL, std::min(budget, 500LL));
+                search_limits.movetime = budget;
+            }
+        }
+        if (!search_limits.infinite && search_limits.movetime < 0 && search_limits.depth <= 0 &&
+            search_limits.nodes <= 0) {
+            search_limits.depth = 6;
         }
 
-        const auto start = Clock::now();
-        if (limits.infinite) {
-            while (!stop_.load(std::memory_order_relaxed)) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const auto on_info = [this](const SearchInfo& info) {
+            std::ostringstream out;
+            out << "info depth " << info.depth << " score ";
+            constexpr int kMate = 31000;
+            if (std::abs(info.score) > kMate - 128) {
+                const int plies = kMate - std::abs(info.score);
+                const int moves = (plies + 1) / 2;
+                out << "mate " << (info.score > 0 ? moves : -moves);
+            } else {
+                out << "cp " << info.score;
             }
-        } else {
-            while (!stop_.load(std::memory_order_relaxed) && elapsed_ms(start) < think_ms) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            out << " nodes " << info.nodes << " time " << info.time_ms;
+            if (!info.pv.empty()) {
+                out << " pv";
+                for (const Move move : info.pv) {
+                    out << ' ' << move_to_uci(move);
+                }
             }
-        }
+            send(out.str());
+        };
 
-        std::mt19937_64 rng(std::random_device{}() ^
-                            std::uint64_t(Clock::now().time_since_epoch().count()));
-        const Move best = pick_random_legal_move(pos, rng);
+        const SearchResult result = search(snapshot, search_limits, stop_, on_info);
         if (!suppress_bestmove_.load(std::memory_order_relaxed)) {
-            send("bestmove " + move_to_uci(best));
+            send("bestmove " + move_to_uci(result.best));
         }
     });
 }
