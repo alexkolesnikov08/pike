@@ -2,6 +2,8 @@
 
 #include "types.h"
 
+#include <cassert>
+
 namespace pike {
 
 // ---------------------------------------------------------------------------
@@ -52,16 +54,19 @@ inline bool more_than_one(Bitboard b) {
 }
 
 inline Square pop_lsb(Bitboard& b) {
-    const Square s = Square(__builtin_ctzll(b));
+    assert(b != 0);
+    const Square s = Square(b ? __builtin_ctzll(b) : 0);
     b &= b - 1;
     return s;
 }
 
 inline Square lsb_square(Bitboard b) {
-    return Square(__builtin_ctzll(b));
+    assert(b != 0);
+    return Square(b ? __builtin_ctzll(b) : 0);
 }
 inline Square msb_square(Bitboard b) {
-    return Square(63 - __builtin_clzll(b));
+    assert(b != 0);
+    return Square(b ? 63 - __builtin_clzll(b) : 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -71,6 +76,10 @@ inline Square msb_square(Bitboard b) {
 extern Bitboard PawnAttacks[COLOR_NB][SQUARE_NB];
 extern Bitboard KnightAttacks[SQUARE_NB];
 extern Bitboard KingAttacks[SQUARE_NB];
+
+inline Bitboard pawn_attacks_bb(Color c, Square s) {
+    return PawnAttacks[int(c)][s];
+}
 
 // Таблицы магии строятся один раз при старте процесса.
 void init_bitboards();
@@ -82,12 +91,13 @@ inline Bitboard queen_attacks(Square s, Bitboard occupied) {
     return bishop_attacks(s, occupied) | rook_attacks(s, occupied);
 }
 
-// Атаки фигуры pt с клетки s при занятости occupied. Для пешек, коней и
+// Атаки фигуры pt с клетки s при занятости occupied. Для пешек нужен цвет,
+// поэтому используй PawnAttacks[color][s] или pawn_attacks_bb(). Для коней и
 // короля занятость не важна.
 inline Bitboard attacks_bb(PieceType pt, Square s, Bitboard occupied) {
     switch (pt) {
     case PAWN:
-        return PawnAttacks[WHITE][s];
+        return 0; // у пешки нет цвета в этом API
     case KNIGHT:
         return KnightAttacks[s];
     case BISHOP:

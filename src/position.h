@@ -35,7 +35,11 @@ class Position {
     Bitboard pieces(Color c, PieceType pt) const { return by_color_[c] & by_type_[pt]; }
     Bitboard pieces(Color c) const { return by_color_[c]; }
     Bitboard occupied() const { return by_color_[WHITE] | by_color_[BLACK]; }
-    Square king_square(Color c) const { return lsb_square(by_color_[c] & by_type_[KING]); }
+    Square king_square(Color c) const {
+        const Bitboard kings = by_color_[c] & by_type_[KING];
+        assert(kings != 0);
+        return kings != 0 ? lsb_square(kings) : NO_SQUARE;
+    }
 
     int castling_rights() const { return castling_; }
     Square ep_square() const { return ep_; }

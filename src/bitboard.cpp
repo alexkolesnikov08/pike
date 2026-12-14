@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdlib>
+#include <mutex>
 
 namespace pike {
 
@@ -131,8 +132,6 @@ void init_magics(bool rook) {
     }
 }
 
-bool initialized = false;
-
 } // namespace
 
 Bitboard bishop_attacks(Square s, Bitboard occupied) {
@@ -146,51 +145,49 @@ Bitboard rook_attacks(Square s, Bitboard occupied) {
 }
 
 void init_bitboards() {
-    if (initialized) {
-        return;
-    }
+    static std::once_flag once;
+    std::call_once(once, [] {
+        for (Square s = SQ_A1; s <= SQ_H8; ++s) {
+            const int f = file_of(s);
+            const int r = rank_of(s);
 
-    for (Square s = SQ_A1; s <= SQ_H8; ++s) {
-        const int f = file_of(s);
-        const int r = rank_of(s);
-
-        for (const int df : {-1, 1}) {
-            const int tf = f + df;
-            if (tf >= 0 && tf < 8 && r + 1 < 8) {
-                PawnAttacks[WHITE][s] |= square_bb(make_square(tf, r + 1));
-            }
-            if (tf >= 0 && tf < 8 && r - 1 >= 0) {
-                PawnAttacks[BLACK][s] |= square_bb(make_square(tf, r - 1));
-            }
-        }
-
-        static constexpr int knight_steps[8][2] = {{1, 2},   {2, 1},   {2, -1}, {1, -2},
-                                                   {-1, -2}, {-2, -1}, {-2, 1}, {-1, 2}};
-        for (const auto& step : knight_steps) {
-            const int tf = f + step[0];
-            const int tr = r + step[1];
-            if (tf >= 0 && tf < 8 && tr >= 0 && tr < 8) {
-                KnightAttacks[s] |= square_bb(make_square(tf, tr));
-            }
-        }
-
-        for (int df = -1; df <= 1; ++df) {
-            for (int dr = -1; dr <= 1; ++dr) {
-                if (df == 0 && dr == 0) {
-                    continue;
-                }
+            for (const int df : {-1, 1}) {
                 const int tf = f + df;
-                const int tr = r + dr;
+                if (tf >= 0 && tf < 8 && r + 1 < 8) {
+                    PawnAttacks[WHITE][s] |= square_bb(make_square(tf, r + 1));
+                }
+                if (tf >= 0 && tf < 8 && r - 1 >= 0) {
+                    PawnAttacks[BLACK][s] |= square_bb(make_square(tf, r - 1));
+                }
+            }
+
+            static constexpr int knight_steps[8][2] = {{1, 2},   {2, 1},   {2, -1}, {1, -2},
+                                                       {-1, -2}, {-2, -1}, {-2, 1}, {-1, 2}};
+            for (const auto& step : knight_steps) {
+                const int tf = f + step[0];
+                const int tr = r + step[1];
                 if (tf >= 0 && tf < 8 && tr >= 0 && tr < 8) {
-                    KingAttacks[s] |= square_bb(make_square(tf, tr));
+                    KnightAttacks[s] |= square_bb(make_square(tf, tr));
+                }
+            }
+
+            for (int df = -1; df <= 1; ++df) {
+                for (int dr = -1; dr <= 1; ++dr) {
+                    if (df == 0 && dr == 0) {
+                        continue;
+                    }
+                    const int tf = f + df;
+                    const int tr = r + dr;
+                    if (tf >= 0 && tf < 8 && tr >= 0 && tr < 8) {
+                        KingAttacks[s] |= square_bb(make_square(tf, tr));
+                    }
                 }
             }
         }
-    }
 
-    init_magics(true);
-    init_magics(false);
-    initialized = true;
+        init_magics(true);
+        init_magics(false);
+    });
 }
 
 } // namespace pike

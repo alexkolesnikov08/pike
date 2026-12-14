@@ -152,7 +152,8 @@ void UCI::start_search(const Limits& limits) {
 
         long long think_ms = 0;
         if (limits.movetime >= 0) {
-            think_ms = limits.movetime < 20 ? limits.movetime : 20;
+            // P0: случайный ходок, но movetime клиента уважаем.
+            think_ms = limits.movetime;
         } else if (limits.wtime >= 0 || limits.btime >= 0) {
             think_ms = 1;
         }

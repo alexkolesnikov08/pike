@@ -69,6 +69,7 @@ bool parse_int(std::string_view text, int min_value, int& out) {
 } // namespace
 
 Position::Position() {
+    init_bitboards();
     Zobrist::init();
     clear_board();
     states_.reserve(1024);
@@ -248,7 +249,17 @@ bool Position::parse_fen(std::string_view fen) {
         if (!is_ok(pawn_sq) || board_[pawn_sq] != make_piece(~side_, PAWN)) {
             return false;
         }
+        // Клетка, с которой пешка пришла двойным ходом, должна быть пустой.
+        const int start_sq = ep + pawn_push(side_);
+        if (!is_ok(start_sq) || board_[start_sq] != NO_PIECE) {
+            return false;
+        }
         ep_ = ep;
+    }
+
+    // Невозможная позиция: соперник уже под боем, хотя очередь хода не его.
+    if (is_attacked(king_square(~side_), occupied(), side_)) {
+        return false;
     }
 
     return true;
@@ -333,7 +344,44 @@ Key Position::compute_key() const {
 }
 
 bool Position::ep_is_capturable() const {
-    return ep_ != NO_SQUARE && (PawnAttacks[int(~side_)][ep_] & pieces(side_, PAWN)) != 0;
+    if (ep_ == NO_SQUARE) {
+        return false;
+    }
+
+    const Color us = side_;
+    const Color them = ~us;
+    Bitboard candidates = PawnAttacks[int(them)][ep_] & pieces(us, PAWN);
+    if (candidates == 0) {
+        return false;
+    }
+
+    // En passant хэшируется, только если существует хотя бы одно легальное
+    // взятие. Иначе связанная пешка даёт разный ключ у позиций с одинаковым
+    // множеством ходов (важно для TT и повторений).
+    const Square captured_sq = ep_ - pawn_push(us);
+    const Square king_sq = king_square(us);
+    const Bitboard enemy_knights = pieces(them, KNIGHT);
+    const Bitboard enemy_bishops = pieces(them, BISHOP) | pieces(them, QUEEN);
+    const Bitboard enemy_rooks = pieces(them, ROOK) | pieces(them, QUEEN);
+    const Bitboard enemy_king = pieces(them, KING);
+
+    while (candidates != 0) {
+        const Square from = pop_lsb(candidates);
+        const Bitboard occ =
+            (occupied() & ~(square_bb(from) | square_bb(captured_sq))) | square_bb(ep_);
+        const Bitboard enemy_pawns = pieces(them, PAWN) & ~square_bb(captured_sq);
+
+        const bool pawn_check = (PawnAttacks[int(us)][king_sq] & enemy_pawns) != 0;
+        const bool knight_check = (KnightAttacks[king_sq] & enemy_knights) != 0;
+        const bool king_check = (KingAttacks[king_sq] & enemy_king) != 0;
+        const bool bishop_check = (bishop_attacks(king_sq, occ) & enemy_bishops) != 0;
+        const bool rook_check = (rook_attacks(king_sq, occ) & enemy_rooks) != 0;
+
+        if (!pawn_check && !knight_check && !king_check && !bishop_check && !rook_check) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool Position::is_attacked(Square s, Bitboard occupied, Color by) const {

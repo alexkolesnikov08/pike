@@ -65,6 +65,7 @@ const PerftCase kFullPerft[] = {
     {"kiwipete d5", "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", 5,
      193690690},
     {"pos3 d5", "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1", 5, 674624},
+    {"pos4 d5", "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1", 5, 15833292},
     {"pos5 d4", "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8", 4, 2103487},
     {"pos6 d4", "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10", 4,
      3894594},
@@ -136,6 +137,9 @@ void test_fen() {
         "4k3/8/8/8/8/8/8/4K3 w - - 0 1 extra",
         "4k3/8/8/8/8/8/8/4K3 w - e3 0 1",
         "4k3/8/8/8/8/8/8/4K3 b - e3 0 1",
+        "k7/8/8/8/8/8/8/R3K3 w - - 0 1",
+        "8/8/8/8/8/8/3k4/3K4 w - - 0 1",
+        "4k3/4p3/8/3PpP2/8/8/8/4K3 w - e6 0 1",
     };
     for (const char* f : bad_fens) {
         Position pos;
@@ -194,6 +198,64 @@ void test_zobrist_and_undo() {
 
     CHECK(capture.set("rnbqkbnr/pppppppp/8/8/3pP3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1"));
     CHECK(capture.key() != no_ep.key());
+
+    // Связанная пешка: взятие на проходе нелегально, ключ не должен зависеть
+    // от поля EP.
+    Position pinned_ep;
+    Position pinned_no_ep;
+    CHECK(pinned_ep.set("8/8/8/K2pP2r/8/8/8/7k w - d6 0 1"));
+    CHECK(pinned_no_ep.set("8/8/8/K2pP2r/8/8/8/7k w - - 0 1"));
+    CHECK(pinned_ep.key() == pinned_no_ep.key());
+
+    // А здесь взятие легально, ключи обязаны различаться.
+    Position free_ep;
+    Position free_no_ep;
+    CHECK(free_ep.set("8/8/8/K2pP3/8/8/8/7k w - d6 0 1"));
+    CHECK(free_no_ep.set("8/8/8/K2pP3/8/8/8/7k w - - 0 1"));
+    CHECK(free_ep.key() != free_no_ep.key());
+}
+
+void test_move_parsing() {
+    Position pos;
+
+    CHECK(pos.set("4k3/P7/8/8/8/8/8/4K3 w - - 0 1"));
+    const Move promotion = pos.move_from_uci("a7a8q");
+    CHECK(move_flag(promotion) == PROMOTION);
+    CHECK(promotion_type(promotion) == QUEEN);
+    CHECK(pos.is_legal(promotion));
+
+    const Move underpromotion = pos.move_from_uci("a7a8n");
+    CHECK(move_flag(underpromotion) == PROMOTION);
+    CHECK(promotion_type(underpromotion) == KNIGHT);
+
+    CHECK(pos.move_from_uci("a7a8") == MOVE_NONE);
+    CHECK(pos.move_from_uci("a7a8x") == MOVE_NONE);
+    CHECK(pos.move_from_uci("a7a8k") == MOVE_NONE);
+
+    const std::string before_fen = pos.fen();
+    const Key before_key = pos.key();
+    pos.make_move(promotion);
+    CHECK(pos.piece_on(SQ_A8) == W_QUEEN);
+    CHECK(pos.key() == pos.compute_key());
+    pos.unmake_move(promotion);
+    CHECK(pos.fen() == before_fen);
+    CHECK(pos.key() == before_key);
+
+    CHECK(pos.set("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1"));
+    const Move ep = pos.move_from_uci("e5d6");
+    CHECK(move_flag(ep) == EN_PASSANT);
+    CHECK(pos.is_legal(ep));
+    pos.make_move(ep);
+    CHECK(pos.piece_on(make_square(FILE_D, RANK_6)) == W_PAWN);
+    CHECK(pos.piece_on(make_square(FILE_D, RANK_5)) == NO_PIECE);
+    CHECK(pos.key() == pos.compute_key());
+    pos.unmake_move(ep);
+    CHECK(pos.fen() == "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1");
+
+    CHECK(pos.set("r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1"));
+    const Move long_castle = pos.move_from_uci("e8c8");
+    CHECK(move_flag(long_castle) == CASTLING);
+    CHECK(pos.is_legal(long_castle));
 }
 
 void run_perft_cases(const PerftCase* cases, std::size_t count) {
@@ -243,6 +305,10 @@ int main(int argc, char** argv) {
     }
 
     if (full) {
+        test_attacks();
+        test_fen();
+        test_zobrist_and_undo();
+        test_move_parsing();
         run_perft_cases(kQuickPerft, sizeof(kQuickPerft) / sizeof(kQuickPerft[0]));
         run_perft_cases(kFullPerft, sizeof(kFullPerft) / sizeof(kFullPerft[0]));
     } else if (quick_only) {
@@ -251,6 +317,7 @@ int main(int argc, char** argv) {
         test_attacks();
         test_fen();
         test_zobrist_and_undo();
+        test_move_parsing();
         run_perft_cases(kQuickPerft, sizeof(kQuickPerft) / sizeof(kQuickPerft[0]));
     }
 

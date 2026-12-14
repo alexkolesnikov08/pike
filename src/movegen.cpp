@@ -20,7 +20,9 @@ void generate_pseudo_legal(const Position& pos, MoveList& list) {
     const Color us = pos.side_to_move();
     const Color them = ~us;
     const Bitboard occ = pos.occupied();
-    const Bitboard targets = ~pos.pieces(us);
+    // Короля соперника не бьём: даже на нелегальной позиции это не должно
+    // приводить к взятию короля и UB в king_square().
+    const Bitboard targets = ~pos.pieces(us) & ~pos.pieces(them, KING);
 
     // Пешки.
     Bitboard pawns = pos.pieces(us, PAWN);

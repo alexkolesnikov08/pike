@@ -1,6 +1,6 @@
 #include "zobrist.h"
 
-#include <cstdint>
+#include <mutex>
 
 namespace pike::Zobrist {
 
@@ -29,11 +29,6 @@ struct PRNG {
 };
 
 void init_once() {
-    static bool initialized = false;
-    if (initialized) {
-        return;
-    }
-
     PRNG rng(0x50494B45ULL); // "PIKE"
     for (auto& piece : psq) {
         for (Key& k : piece) {
@@ -47,13 +42,13 @@ void init_once() {
         k = rng.nonzero();
     }
     side = rng.nonzero();
-    initialized = true;
 }
 
 } // namespace
 
 void init() {
-    init_once();
+    static std::once_flag once;
+    std::call_once(once, init_once);
 }
 
 } // namespace pike::Zobrist
