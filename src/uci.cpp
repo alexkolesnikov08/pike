@@ -190,14 +190,13 @@ void UCI::stop_search(bool emit_bestmove) {
 
 void UCI::cmd_go(std::istringstream& is) {
     Limits limits;
+    bool ponder = false;
     std::string token;
     while (is >> token) {
         if (token == "infinite") {
             limits.infinite = true;
         } else if (token == "ponder") {
-            // Ponder не рекламируется и не поддерживается. Не запускаем
-            // бесконечный поиск: GUI не пришлёт ponderhit.
-            send("info string ponder not supported");
+            ponder = true;
         } else if (token == "wtime" || token == "btime" || token == "winc" || token == "binc" ||
                    token == "movetime" || token == "movestogo" || token == "depth" ||
                    token == "nodes" || token == "mate") {
@@ -227,6 +226,13 @@ void UCI::cmd_go(std::istringstream& is) {
             // обрывать разбор следующих лимитов.
             continue;
         }
+    }
+
+    if (ponder) {
+        // Ponder не рекламируется и не поддерживается: не запускаем поиск,
+        // иначе GUI получит bestmove, которого не ждёт.
+        send("info string ponder not supported");
+        return;
     }
     start_search(limits);
 }

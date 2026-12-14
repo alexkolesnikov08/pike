@@ -156,6 +156,14 @@ def main() -> int:
         assert line == "bestmove 0000", line
         engine.assert_no_extra_bestmove()
 
+        # Ponder не поддержан: команда не должна запускать поиск.
+        engine.send("position startpos")
+        engine.send("go ponder movetime 1")
+        engine.expect_prefix("info string ponder not supported", 2.0)
+        engine.send("isready")
+        engine.expect_prefix("readyok", 2.0)
+        engine.assert_no_extra_bestmove()
+
         # FEN + ходы.
         engine.send(
             "position fen r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1 "
