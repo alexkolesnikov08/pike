@@ -1,0 +1,311 @@
+#include "bitboard.h"
+#include "movegen.h"
+#include "perft.h"
+#include "uci.h"
+
+#include <chrono>
+#include <iostream>
+#include <sstream>
+#include <vector>
+
+namespace pike {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+constexpr const char* kEngineName = "Pike 0.1.0";
+
+struct BenchPosition {
+    const char* fen;
+    int depth;
+};
+
+constexpr BenchPosition kBenchPositions[] = {
+    {"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", 4},
+    {"r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", 4},
+    {"8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1", 4},
+    {"r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1", 4},
+    {"rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8", 3},
+    {"r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10", 3},
+};
+
+long long elapsed_ms(Clock::time_point start) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+}
+
+} // namespace
+
+UCI::UCI() : fallback_rng_(std::random_device{}()) {}
+
+void UCI::send(std::string_view line) {
+    std::lock_guard<std::mutex> lock(output_mutex_);
+    std::cout << line << '\n' << std::flush;
+}
+
+void UCI::cmd_uci() {
+    send("id name " + std::string(kEngineName));
+    send("id author Pike");
+    send("uciok");
+}
+
+void UCI::cmd_display() {
+    std::ostringstream out;
+    for (int rank = RANK_8; rank >= RANK_1; --rank) {
+        out << rank + 1 << " ";
+        for (int file = FILE_A; file <= FILE_H; ++file) {
+            const Piece pc = pos_.piece_on(make_square(file, rank));
+            out << ' ';
+            out << (pc == NO_PIECE ? '.' : piece_char(pc));
+        }
+        out << '\n';
+    }
+    out << "  a b c d e f g h\n";
+    out << "fen: " << pos_.fen() << '\n';
+    out << "key: " << std::hex << pos_.key() << std::dec << '\n';
+    send(out.str());
+}
+
+void UCI::cmd_position(std::istringstream& is) {
+    stop_search();
+
+    std::string token;
+    if (!(is >> token)) {
+        return;
+    }
+
+    Position next;
+    std::string moves_token;
+
+    if (token == "startpos") {
+        if (!next.set(START_FEN)) {
+            send("info string failed to set startpos");
+            return;
+        }
+        if (is >> moves_token && moves_token != "moves") {
+            send("info string unexpected token after startpos: " + moves_token);
+            return;
+        }
+    } else if (token == "fen") {
+        std::string fen;
+        std::string part;
+        while (is >> part) {
+            if (part == "moves") {
+                moves_token = part;
+                break;
+            }
+            if (!fen.empty()) {
+                fen += ' ';
+            }
+            fen += part;
+        }
+        if (!next.set(fen)) {
+            send("info string invalid fen");
+            return;
+        }
+    } else {
+        send("info string expected startpos or fen");
+        return;
+    }
+
+    if (moves_token == "moves") {
+        while (is >> token) {
+            const Move m = next.move_from_uci(token);
+            if (m == MOVE_NONE || !next.is_legal(m)) {
+                send("info string illegal move: " + token);
+                return;
+            }
+            next.make_move(m);
+        }
+    }
+
+    pos_ = std::move(next);
+}
+
+Move UCI::pick_random_legal_move(Position& pos, std::mt19937_64& rng) {
+    MoveList list;
+    generate_pseudo_legal(pos, list);
+
+    std::vector<Move> legal;
+    legal.reserve(static_cast<std::size_t>(list.size));
+    for (int i = 0; i < list.size; ++i) {
+        if (pos.is_legal(list.moves[i])) {
+            legal.push_back(list.moves[i]);
+        }
+    }
+    if (legal.empty()) {
+        return MOVE_NONE;
+    }
+
+    std::uniform_int_distribution<std::size_t> dist(0, legal.size() - 1);
+    return legal[dist(rng)];
+}
+
+void UCI::start_search(const Limits& limits) {
+    stop_search();
+    stop_.store(false);
+
+    const Position snapshot = pos_;
+    search_thread_ = std::thread([this, snapshot, limits]() {
+        Position pos = snapshot;
+
+        long long think_ms = 0;
+        if (limits.movetime >= 0) {
+            think_ms = limits.movetime < 20 ? limits.movetime : 20;
+        } else if (limits.wtime >= 0 || limits.btime >= 0) {
+            think_ms = 1;
+        }
+
+        const auto start = Clock::now();
+        if (limits.infinite) {
+            while (!stop_.load(std::memory_order_relaxed)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        } else {
+            while (!stop_.load(std::memory_order_relaxed) && elapsed_ms(start) < think_ms) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+
+        std::mt19937_64 rng(std::random_device{}() ^
+                            std::uint64_t(Clock::now().time_since_epoch().count()));
+        const Move best = pick_random_legal_move(pos, rng);
+        send("bestmove " + move_to_uci(best));
+    });
+}
+
+void UCI::stop_search() {
+    if (search_thread_.joinable()) {
+        stop_.store(true, std::memory_order_relaxed);
+        search_thread_.join();
+    }
+}
+
+void UCI::cmd_go(std::istringstream& is) {
+    Limits limits;
+    std::string token;
+    while (is >> token) {
+        if (token == "infinite") {
+            limits.infinite = true;
+        } else if (token == "ponder") {
+            limits.ponder = true;
+        } else {
+            long long value = 0;
+            if (!(is >> value)) {
+                break;
+            }
+            if (token == "wtime") {
+                limits.wtime = value;
+            } else if (token == "btime") {
+                limits.btime = value;
+            } else if (token == "winc") {
+                limits.winc = value;
+            } else if (token == "binc") {
+                limits.binc = value;
+            } else if (token == "movetime") {
+                limits.movetime = value;
+            } else if (token == "movestogo") {
+                limits.movestogo = static_cast<int>(value);
+            } else if (token == "depth") {
+                limits.depth = static_cast<int>(value);
+            } else if (token == "nodes") {
+                limits.nodes = value;
+            }
+        }
+    }
+    start_search(limits);
+}
+
+void UCI::cmd_perft(std::istringstream& is) {
+    int depth = 1;
+    is >> depth;
+    if (depth < 1 || depth > 10) {
+        send("info string perft depth must be 1..10");
+        return;
+    }
+
+    Position pos = pos_;
+    const auto start = Clock::now();
+    const std::uint64_t nodes = perft(pos, depth);
+    const long long ms = elapsed_ms(start);
+    const long long nps = ms > 0 ? static_cast<long long>(nodes) * 1000 / ms : 0;
+
+    std::ostringstream out;
+    out << "info string perft depth " << depth << " nodes " << nodes << " time_ms " << ms << " nps "
+        << nps;
+    send(out.str());
+}
+
+void UCI::cmd_bench() {
+    stop_search();
+
+    const auto start = Clock::now();
+    std::uint64_t total = 0;
+
+    for (const auto& entry : kBenchPositions) {
+        Position pos;
+        if (!pos.set(entry.fen)) {
+            send("info string bench: bad fen");
+            return;
+        }
+        const std::uint64_t nodes = perft(pos, entry.depth);
+        total += nodes;
+
+        std::ostringstream out;
+        out << "info string bench depth " << entry.depth << " nodes " << nodes << " fen "
+            << entry.fen;
+        send(out.str());
+    }
+
+    const long long ms = elapsed_ms(start);
+    std::ostringstream out;
+    out << "Nodes searched : " << total << "\ntime_ms : " << ms;
+    send(out.str());
+}
+
+void UCI::loop() {
+    init_bitboards();
+
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        std::istringstream is(line);
+        std::string token;
+        if (!(is >> token)) {
+            continue;
+        }
+
+        if (token == "uci") {
+            cmd_uci();
+        } else if (token == "isready") {
+            send("readyok");
+        } else if (token == "position") {
+            cmd_position(is);
+        } else if (token == "go") {
+            stop_search();
+            cmd_go(is);
+        } else if (token == "stop") {
+            stop_search();
+        } else if (token == "quit") {
+            stop_search();
+            break;
+        } else if (token == "perft") {
+            cmd_perft(is);
+        } else if (token == "bench") {
+            cmd_bench();
+        } else if (token == "d") {
+            cmd_display();
+        } else if (token == "setoption") {
+            // Опций пока нет; команду принимаем молча.
+        } else if (token == "ucinewgame") {
+            // Состояния поиска пока нет.
+        } else if (token == "ponderhit") {
+            // Ponder не поддерживается.
+        } else {
+            send("info string unknown command: " + token);
+        }
+    }
+
+    stop_search();
+}
+
+} // namespace pike

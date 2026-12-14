@@ -1,11 +1,42 @@
-build/ cmake-build-*/ CMakeCache.txt CMakeFiles/
-*.o *.a *.so *.dylib
-bench*.log
-.venv/ __pycache__/ *.pyc
-*.pgn *.epd *.bin *.nnue
-nets/ datasets/ *.pt *.onnx
-fastchess/ ordo fastchess.exe anchors.csv
-results/
-.DS_Store Thumbs.db
-.vscode/ .idea/
+# Сборка
+build/
+build-*/
+cmake-build-*/
+CMakeCache.txt
+CMakeFiles/
+compile_commands.json
+*.o
+*.a
+*.so
+*.dylib
 *.dSYM/
+
+# Логи и временные файлы
+bench*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Шахматные артефакты
+*.pgn
+*.epd
+*.bin
+*.nnue
+*.pt
+*.onnx
+nets/
+datasets/
+results/
+fastchess/
+fastchess.exe
+ordo
+anchors.csv
+
+# Локальные исходники для справки (SF11 и т.п.)
+vendor/

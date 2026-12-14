@@ -1,0 +1,79 @@
+cmake_minimum_required(VERSION 3.20)
+
+project(pike VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Тип сборки" FORCE)
+endif()
+
+option(PIKE_SANITIZE "Собрать с ASan/UBSan" OFF)
+option(PIKE_VERIFY "Проверять инварианты после каждого хода" OFF)
+
+add_library(pike_core STATIC
+    src/bitboard.cpp
+    src/zobrist.cpp
+    src/position.cpp
+    src/movegen.cpp
+    src/perft.cpp
+)
+target_include_directories(pike_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
+add_executable(pike
+    src/main.cpp
+    src/uci.cpp
+)
+target_link_libraries(pike PRIVATE pike_core)
+
+if(MSVC)
+    target_compile_options(pike_core PRIVATE /W4 /utf-8)
+    target_compile_options(pike PRIVATE /W4 /utf-8)
+else()
+    target_compile_options(pike_core PRIVATE
+        -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion
+        -Wold-style-cast -Wnon-virtual-dtor -Woverloaded-virtual
+    )
+    target_compile_options(pike PRIVATE
+        -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion
+        -Wold-style-cast -Wnon-virtual-dtor -Woverloaded-virtual
+    )
+endif()
+
+if(PIKE_VERIFY)
+    target_compile_definitions(pike_core PRIVATE PIKE_VERIFY=1)
+endif()
+
+if(PIKE_SANITIZE)
+    if(MSVC)
+        message(FATAL_ERROR "PIKE_SANITIZE поддерживается только для clang/gcc")
+    endif()
+    target_compile_options(pike_core PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_compile_options(pike PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(pike_core PUBLIC -fsanitize=address,undefined)
+    target_link_options(pike PUBLIC -fsanitize=address,undefined)
+endif()
+
+find_package(Threads REQUIRED)
+target_link_libraries(pike PRIVATE Threads::Threads)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(pike_tests tests/test_main.cpp)
+    target_link_libraries(pike_tests PRIVATE pike_core)
+    add_test(NAME unit COMMAND pike_tests)
+    add_test(NAME perft_quick COMMAND pike_tests --quick)
+    add_test(NAME perft_full COMMAND pike_tests --full)
+    set_tests_properties(perft_full PROPERTIES LABELS slow TIMEOUT 900)
+
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME uci_smoke
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/uci_smoke.py
+                    $<TARGET_FILE:pike>)
+        set_tests_properties(uci_smoke PROPERTIES TIMEOUT 60)
+    endif()
+endif()
