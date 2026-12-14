@@ -45,7 +45,7 @@ void generate_pseudo_legal(const Position& pos, MoveList& list) {
             }
         }
 
-        Bitboard captures = PawnAttacks[int(us)][from] & pos.pieces(them);
+        Bitboard captures = PawnAttacks[int(us)][from] & pos.pieces(them) & ~pos.pieces(them, KING);
         while (captures != 0) {
             const Square to_cap = pop_lsb(captures);
             if (relative_rank_of(us, to_cap) == RANK_8) {
