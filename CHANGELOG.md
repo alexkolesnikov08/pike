@@ -11,8 +11,12 @@
 - `tools/measure.py`: PGN-анализ, W/D/L, пары, Elo/CI/LOS/SPRT LLR, запуск A/B и SPRT с проверкой условий и сверкой с логом fastchess; `tools/validate_bench.py` и `tools/fake_scripted_uci.py` — калибровка известными Elo (+107.54/-107.54/0), SPRT H1/H0, no-op и повтор seed.
 - `tools/ladder.py` — пул `ladder-v1` (`anchors.csv`, калибровка якорей, гаунтлет Ordo, проверка дрейфа референса); `tools/tactics.py` — сюита STS v6 (1188 позиций, guardrail).
 - `tests/measure_smoke.py` и CTest `measure_smoke`.
+- P3: таблица транспозиций (по умолчанию 32 МБ, UCI `Hash` 1..512), запись хранит `key`, хэш контекста повторений `history` и `rule50`; глубинный приоритет замены и освобождение памяти при resize. PVS, killers/history, TT-move ordering, check extension +1, NMP R=2 при d≥3 (с гардами на материал, пат и 50-ходовое правило), futility d1 300 cp (только не-PV и без обратимого контекста), LMR `1 + ln(d)·ln(i)/2`, aspiration ±25 cp при d≥5.
+- P3: time management soft/hard (`usable/20 + inc/2`, `hard ≤ min(3·soft, 0.81·usable)`, запас 30 мс, min think 20 мс), проверка hard каждые 1024 узла, запрет новой итерации после 50% soft, ужесточение до hard после fail-low/смены лучшего хода; явный `movetime` не режется soft-гейтом. `setoption`/`ucinewgame` останавливают поиск перед изменением TT; строгий разбор `Hash`.
+- P3: `Position::make_null/unmake_null` для null move; PV не обрывается TT-cutoff на PV-узлах; оценки, зависящие от повторений, не сохраняются в TT.
 
 ### Исправлено
+- P3-ревью: гонка/UAF при `setoption Hash`/`ucinewgame` во время поиска, утечка контекста 50-ходового правила и повторений через TT, превышение лимита узлов на PVS re-search, шкала history выше взятий, неполный PV на прогретом TT, замена глубоких записей TT, null move без инкремента `rule50`, NMP на патовой позиции, futility на PV/повторениях, залипание `force_hard`, двойное продление шаха на горизонте, переполнение времени при огромных часах.
 - PeSTO PST перевёрнуты: белые используют `sq ^ 56`, чёрные — `sq`. До этого движок играл с инвертированной доской.
 - Поиск видит повторения, 50-ходовое правило и недостаточный материал; добавлена конверсия KQK/KRK/KBNK/KPK.
 - `go infinite` не печатает `bestmove` до `stop`; лимит `go nodes` проверяется на каждом узле; счётчики узлов не дублируются.
