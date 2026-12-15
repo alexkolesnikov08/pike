@@ -78,8 +78,8 @@ PROFILES: dict[str, dict[str, Any]] = {
             "srand": 20261215,
         },
     },
-    "ab-3+2": {
-        "description": "Целевой блиц 3+2, 8moves_v3, random seed 20261215.",
+    "ab-blitz": {
+        "description": "Блиц-профиль (3+2), 8moves_v3, random seed 20261215.",
         "tc": "3+2",
         "timemargin": 200,
         "maxmoves": 300,

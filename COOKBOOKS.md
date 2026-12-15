@@ -85,7 +85,7 @@
 - [fairy-stockfish/spsa](https://github.com/fairy-stockfish/spsa) — готовый тюнер.
 - [Fishtest first test](https://official-stockfish.github.io/docs/fishtest-wiki/Creating-my-first-test.html) — диагностика «не двигается → ck мал».
 - Первые 10: LMR base/coeff, NMP base, futility d1, SEE-threshold, qsearch delta, aspiration, move-count, ProbCut, singular margin. Eval-веса — в NNUE, не в SPSA.
-- Рецепт 10ч: smoke 200 → SPSA 8–12k → валидация SPRT кап 20k → санити 3+2 + tactics.
+- Рецепт 10ч: smoke 200 → SPSA 8–12k → валидация SPRT кап 20k → блиц-санити + tactics.
 
 ---
 
@@ -95,7 +95,7 @@
 - [SF timeman.cpp](https://github.com/official-stockfish/Stockfish/blob/master/src/timeman.cpp) — optimum/maximum, `0.81*rem-overhead`.
 - Формула старта: `soft0 = usable/div + inc/2`, `hard = min(3*soft0, 0.81*rem-ov)`. Soft только между итерациями, hard каждые 1024 узла. Новую итерацию не начинать при `elapsed > 50% soft`.
 - Panic: резать soft, fail-low доводить до hard. Pressure: держать напряжение.
-- Мерить: парные без `-recover`, `timeleft/latency`, цель 0 на ~3000 3+0. Overhead ≥ p99 latency. Minimum 20 мс.
+- Мерить: парные без `-recover`, `timeleft/latency`, цель 0 на ~3000 блиц-партиях без инкремента. Overhead ≥ p99 latency. Minimum 20 мс.
 
 ---
 
