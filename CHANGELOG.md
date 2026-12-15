@@ -7,6 +7,10 @@
 ### Добавлено
 - P2 baseline: PeSTO-оценка (материал, PST, tapered mg/eg, tempo, пара слонов), negamax/alpha-beta, quiescence, MVV-LVA, iterative deepening, UCI `info` с depth/score/nodes/time/pv.
 - Простейший бюджет времени для `go wtime/btime`; `go depth/nodes/movetime/infinite` работают.
+- Протокол измерений 1.1 (`METRICS.md`): A/B fixed-N, SPRT `model=logistic`, пул `ladder-v1`, парные pentanomial 95% CI, манифест до старта с SHA256 книги/движков, запрет `-recover`, калибровка стенда.
+- `tools/measure.py`: PGN-анализ, W/D/L, пары, Elo/CI/LOS/SPRT LLR, запуск A/B и SPRT с проверкой условий и сверкой с логом fastchess; `tools/validate_bench.py` и `tools/fake_scripted_uci.py` — калибровка известными Elo (+107.54/-107.54/0), SPRT H1/H0, no-op и повтор seed.
+- `tools/ladder.py` — пул `ladder-v1` (`anchors.csv`, калибровка якорей, гаунтлет Ordo, проверка дрейфа референса); `tools/tactics.py` — сюита STS v6 (1188 позиций, guardrail).
+- `tests/measure_smoke.py` и CTest `measure_smoke`.
 
 ### Исправлено
 - PeSTO PST перевёрнуты: белые используют `sq ^ 56`, чёрные — `sq`. До этого движок играл с инвертированной доской.
