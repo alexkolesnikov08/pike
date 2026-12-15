@@ -450,11 +450,70 @@ void test_search() {
     CHECK(mate.best == make_move(SQ_B1, SQ_B8));
     CHECK(mate.score > 30000);
 
+    // Мат имеет приоритет над 50-ходовой ничьей (rule50=99 -> 100 после Qb8#).
+    CHECK(pos.set("7k/8/6K1/8/8/8/8/1Q6 w - - 99 1"));
+    for (const int mate_depth : {1, 2}) {
+        TranspositionTable tt_mate(1);
+        SearchLimits mate_limits;
+        mate_limits.depth = mate_depth;
+        std::atomic<bool> mate_stop{false};
+        const SearchResult fifty_mate = search(pos, mate_limits, mate_stop, tt_mate);
+        CHECK(fifty_mate.best == make_move(SQ_B1, SQ_B8));
+        CHECK(fifty_mate.score > 30000);
+    }
+
+    // Уже заматованная позиция при rule50 >= 100 — мат, а не ничья.
+    CHECK(pos.set("7k/6Q1/6K1/8/8/8/8/8 b - - 100 1"));
+    {
+        TranspositionTable tt_mated(1);
+        SearchLimits mated_limits;
+        mated_limits.depth = 2;
+        std::atomic<bool> mated_stop{false};
+        const SearchResult mated = search(pos, mated_limits, mated_stop, tt_mated);
+        CHECK(mated.best == MOVE_NONE);
+        CHECK(mated.score < -30000);
+    }
+
+    // Пат при rule50 >= 100 остаётся ничьей 0.
+    CHECK(pos.set("7k/5Q2/6K1/8/8/8/8/8 b - - 100 1"));
+    {
+        TranspositionTable tt_stale100(1);
+        SearchLimits stale_limits;
+        stale_limits.depth = 1;
+        std::atomic<bool> stale_stop{false};
+        const SearchResult stale100 = search(pos, stale_limits, stale_stop, tt_stale100);
+        CHECK(stale100.best == MOVE_NONE);
+        CHECK(stale100.score == 0);
+    }
+
     // Пат: ходов нет, оценка 0.
     CHECK(pos.set("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1"));
     const SearchResult stalemate = search(pos, limits, stop, tt);
     CHECK(stalemate.best == MOVE_NONE);
     CHECK(stalemate.score == 0);
+
+    // S3: пат на листе qsearch обязан оцениваться в 0, а не в stand-pat
+    // материала (единственный ход e4c6 приводит к пату чёрных).
+    CHECK(pos.set("k6b/pnp3p1/N5P1/8/4B3/8/8/K7 w - - 0 1"));
+    {
+        TranspositionTable tt_stale_leaf(1);
+        SearchLimits stale_leaf_limits;
+        stale_leaf_limits.depth = 1;
+        std::atomic<bool> stale_leaf_stop{false};
+        const SearchResult stale_leaf = search(pos, stale_leaf_limits, stale_leaf_stop, tt_stale_leaf);
+        CHECK(stale_leaf.best == pos.move_from_uci("e4c6"));
+        CHECK(stale_leaf.score == 0);
+    }
+    CHECK(pos.set("k6b/pnp3p1/N1B3P1/8/8/8/8/K7 b - - 0 1"));
+    {
+        TranspositionTable tt_stale_root(1);
+        SearchLimits stale_root_limits;
+        stale_root_limits.depth = 1;
+        std::atomic<bool> stale_root_stop{false};
+        const SearchResult stale_root = search(pos, stale_root_limits, stale_root_stop, tt_stale_root);
+        CHECK(stale_root.best == MOVE_NONE);
+        CHECK(stale_root.score == 0);
+    }
 
     // Заранее взведённый stop: поиск обязан вернуть легальный ход, а не 0.
     CHECK(pos.set(START_FEN));
@@ -467,12 +526,37 @@ void test_search() {
     CHECK(pos.set("7k/8/8/8/8/8/8/KQ6 w - - 100 1"));
     const SearchResult fifty = search(pos, limits, stop, tt);
     CHECK(fifty.score == 0);
+    // На rule50=99 без мата за один ход любая тихая попытка упирается в
+    // 50-ходовую ничью (NMP-гард rule50 и draw_kind).
+    CHECK(pos.set("k7/8/2K5/8/8/8/8/7Q w - - 99 1"));
+    {
+        TranspositionTable tt_rule99(1);
+        SearchLimits rule99_limits;
+        rule99_limits.depth = 3;
+        std::atomic<bool> rule99_stop{false};
+        const SearchResult rule99 = search(pos, rule99_limits, rule99_stop, tt_rule99);
+        CHECK(rule99.score == 0);
+        CHECK(rule99.best != MOVE_NONE);
+        CHECK(pos.is_legal(rule99.best));
+    }
     CHECK(pos.set("7k/8/8/8/8/8/8/K6K w - - 0 1") == false); // два белых короля
     CHECK(pos.set("7k/8/8/8/8/8/8/K7 w - - 0 1"));
     const SearchResult bare = search(pos, limits, stop, tt);
     CHECK(bare.score == 0);
+    // Один слон/конь без пешек и тяжёлых фигур — недостаточный материал.
+    CHECK(pos.set("8/8/4k3/8/8/4K3/8/5B2 w - - 0 1"));
+    {
+        TranspositionTable tt_bishop(1);
+        SearchLimits bishop_limits;
+        bishop_limits.depth = 2;
+        std::atomic<bool> bishop_stop{false};
+        const SearchResult bishop_only = search(pos, bishop_limits, bishop_stop, tt_bishop);
+        CHECK(bishop_only.score == 0);
+        CHECK(bishop_only.best != MOVE_NONE);
+    }
 
-    // Повторение стартовой позиции (дважды) — поиск видит ничью.
+    // S2: историческое повторение на корне не обрывает поиск (ply==0 не
+    // считает повторение ничьей), но повторения глубже корня ловятся.
     CHECK(pos.set(START_FEN));
     for (const char* move : {"g1f3", "g8f6", "f3g1", "f6g8"}) {
         const Move m = pos.move_from_uci(move);
@@ -480,8 +564,25 @@ void test_search() {
         CHECK(pos.is_legal(m));
         pos.make_move(m);
     }
-    const SearchResult repetition = search(pos, limits, stop, tt);
-    CHECK(repetition.score == 0);
+    {
+        TranspositionTable tt_rep_root(1);
+        SearchLimits rep_root_limits;
+        rep_root_limits.depth = 4;
+        std::atomic<bool> rep_root_stop{false};
+        SearchInfo last_info;
+        bool got_info = false;
+        const SearchResult repetition =
+            search(pos, rep_root_limits, rep_root_stop, tt_rep_root, [&](const SearchInfo& info) {
+                last_info = info;
+                got_info = true;
+            });
+        CHECK(repetition.score != 0);
+        CHECK(repetition.best != MOVE_NONE);
+        CHECK(repetition.best != pos.move_from_uci("a2a3"));
+        CHECK(pos.is_legal(repetition.best));
+        CHECK(got_info);
+        CHECK(!last_info.pv.empty());
+    }
 
     // Регрессия P3-ревью: TT не должен переиспользовать оценку из другого
     // контекста 50-ходового правила.
@@ -514,10 +615,14 @@ void test_search() {
             pos.make_move(m);
         }
         const SearchResult rep = search(pos, lim, st, tt_rep);
-        CHECK(rep.score == 0);
+        CHECK(rep.score != 0); // на корне повторение не ничья
+        CHECK(rep.best != MOVE_NONE);
+        // Результат корня зависит от истории повторений — в TT он не пишется.
+        CHECK(tt_rep.probe(pos.key()) == nullptr);
         CHECK(pos.set(START_FEN));
         const SearchResult normal = search(pos, lim, st, tt_rep);
         CHECK(normal.score != 0);
+        CHECK(normal.best != MOVE_NONE);
     }
 
     // Лимит узлов соблюдается строго, ход остаётся легальным.
@@ -559,6 +664,253 @@ void test_search() {
                 CHECK(walk.is_legal(m));
                 walk.make_move(m);
             }
+        }
+    }
+
+    // U2: при limits.nodes > 0 и depth == 0 max_depth не ограничен 6.
+    {
+        Position nodes_pos;
+        CHECK(nodes_pos.set(START_FEN));
+        TranspositionTable tt_nodes_depth(1);
+        SearchLimits node_depth_limits;
+        node_depth_limits.depth = 0;
+        node_depth_limits.nodes = 200000;
+        std::atomic<bool> node_depth_stop{false};
+        const SearchResult node_depth =
+            search(nodes_pos, node_depth_limits, node_depth_stop, tt_nodes_depth);
+        CHECK(node_depth.depth > 6);
+        CHECK(node_depth.nodes <= 200000);
+        CHECK(node_depth.best != MOVE_NONE);
+        CHECK(nodes_pos.is_legal(node_depth.best));
+    }
+
+    // U8: go infinite игнорирует movetime/depth/nodes и soft/hard time;
+    // единственный ограничитель — stop.
+    {
+        Position inf_pos;
+        CHECK(inf_pos.set(START_FEN));
+        TranspositionTable tt_inf(1);
+        SearchLimits inf_limits;
+        inf_limits.infinite = true;
+        inf_limits.depth = 1;
+        inf_limits.nodes = 1;
+        inf_limits.movetime = 0;
+        inf_limits.soft_time = 0;
+        inf_limits.hard_time = 0;
+        std::atomic<bool> inf_stop{false};
+        int last_depth = 0;
+        const SearchResult inf =
+            search(inf_pos, inf_limits, inf_stop, tt_inf, [&](const SearchInfo& info) {
+                last_depth = info.depth;
+                if (info.depth >= 2) {
+                    inf_stop.store(true);
+                }
+            });
+        CHECK(inf.depth >= 2);
+        CHECK(last_depth >= 2);
+        CHECK(inf.nodes > 1);
+        CHECK(inf.best != MOVE_NONE);
+        CHECK(inf_pos.is_legal(inf.best));
+    }
+
+    // S4/check extension: поиск в шахе находит мат в один Qxg4#.
+    {
+        Position check_pos;
+        CHECK(check_pos.set("8/8/1r6/8/Q5qk/4PK2/8/8 w - - 0 1"));
+        TranspositionTable tt_check(1);
+        SearchLimits check_limits;
+        check_limits.depth = 2;
+        std::atomic<bool> check_stop{false};
+        const SearchResult check_mate = search(check_pos, check_limits, check_stop, tt_check);
+        CHECK(check_mate.best == check_pos.move_from_uci("a4g4"));
+        CHECK(check_mate.score > 30000);
+    }
+
+    // S6: null-поиск может сам дойти до rule50=100; такой 0 не должен давать
+    // ложный NMP-cutoff. При root rule50=88 и depth 14 старый код выбирал
+    // a1b2 из-за ложного cutoff, корректный поиск — b1c3.
+    {
+        Position nmp_pos;
+        CHECK(nmp_pos.set("k7/8/8/8/8/8/8/KN2n3 w - - 88 1"));
+        TranspositionTable tt_nmp(1);
+        SearchLimits nmp_limits;
+        nmp_limits.depth = 14;
+        std::atomic<bool> nmp_stop{false};
+        const SearchResult nmp_res = search(nmp_pos, nmp_limits, nmp_stop, tt_nmp);
+        CHECK(nmp_res.depth == 14);
+        CHECK(nmp_res.best == nmp_pos.move_from_uci("b1c3"));
+        CHECK(nmp_res.score == 0);
+    }
+
+    // TT: корневая запись EXACT с корректным best/rule50, дочерние записи
+    // имеют флаги (включая UPPER/LOWER), history и rule50.
+    {
+        Position tt_pos;
+        CHECK(tt_pos.set(START_FEN));
+        TranspositionTable tt_probe(1);
+        SearchLimits probe_limits;
+        probe_limits.depth = 1;
+        std::atomic<bool> probe_stop{false};
+        const SearchResult probe_res = search(tt_pos, probe_limits, probe_stop, tt_probe);
+        const TTEntry* root_entry = tt_probe.probe(tt_pos.key());
+        CHECK(root_entry != nullptr);
+        if (root_entry != nullptr) {
+            CHECK(root_entry->best == probe_res.best);
+            CHECK(root_entry->depth >= 1);
+            CHECK(root_entry->flag == TT_EXACT);
+            CHECK(root_entry->rule50 == tt_pos.rule50());
+            CHECK(root_entry->history != 0);
+        }
+
+        TranspositionTable tt_children(1);
+        probe_limits.depth = 2;
+        search(tt_pos, probe_limits, probe_stop, tt_children);
+        MoveList moves;
+        generate_pseudo_legal(tt_pos, moves);
+        bool saw_child = false;
+        bool saw_non_exact_flag = false;
+        for (int i = 0; i < moves.size; ++i) {
+            const Move m = moves.moves[i];
+            if (!tt_pos.is_legal(m)) {
+                continue;
+            }
+            Position child = tt_pos;
+            child.make_move(m);
+            const TTEntry* entry = tt_children.probe(child.key());
+            if (entry == nullptr || entry->depth < 1) {
+                continue;
+            }
+            saw_child = true;
+            CHECK(entry->rule50 == child.rule50());
+            CHECK(entry->history != 0);
+            if (entry->flag != TT_EXACT) {
+                saw_non_exact_flag = true;
+            }
+        }
+        CHECK(saw_child);
+        CHECK(saw_non_exact_flag);
+    }
+
+    // TT: при одинаковом ключе, но другом history/rule50 записи не должны
+    // переиспользоваться; проверяем, что поля контекста действительно различны
+    // и поиск обновляет запись под свой контекст.
+    {
+        Position hist_a;
+        CHECK(hist_a.set(START_FEN));
+        for (const char* move : {"g1f3", "g8f6", "f3g1", "f6g8"}) {
+            hist_a.make_move(hist_a.move_from_uci(move));
+        }
+        Position hist_b;
+        CHECK(hist_b.set(START_FEN));
+        for (const char* move : {"b1c3", "b8c6", "c3b1", "c6b8"}) {
+            hist_b.make_move(hist_b.move_from_uci(move));
+        }
+        CHECK(hist_a.key() == hist_b.key());
+        CHECK(hist_a.rule50() == hist_b.rule50());
+        const auto states_a = hist_a.history_states();
+        const auto states_b = hist_b.history_states();
+        CHECK(states_a.size() == states_b.size());
+        CHECK(states_a.size() > 2 && states_a[1].key != states_b[1].key);
+
+        TranspositionTable tt_history(1);
+        SearchLimits history_limits;
+        history_limits.depth = 2;
+        std::atomic<bool> history_stop{false};
+        search(hist_a, history_limits, history_stop, tt_history);
+
+        // Ход g1f3 в hist_a возвращает позицию из истории (повторение на
+        // ply=1): ниже корня оно распознаётся и TT не пишется.
+        Position repeated_child = hist_a;
+        const Move nf3 = hist_a.move_from_uci("g1f3");
+        repeated_child.make_move(nf3);
+        CHECK(tt_history.probe(repeated_child.key()) == nullptr);
+
+        // Ход g1h3 в обеих историях не повторение, но history-контекст разный.
+        Position child_a = hist_a;
+        child_a.make_move(hist_a.move_from_uci("g1h3"));
+        const TTEntry* entry_a = tt_history.probe(child_a.key());
+        CHECK(entry_a != nullptr);
+        Key history_a = 0;
+        if (entry_a != nullptr) {
+            history_a = entry_a->history;
+            CHECK(entry_a->history != 0);
+            CHECK(entry_a->rule50 == child_a.rule50());
+        }
+
+        search(hist_b, history_limits, history_stop, tt_history);
+        Position child_b = hist_b;
+        child_b.make_move(hist_b.move_from_uci("g1h3"));
+        CHECK(child_a.key() == child_b.key());
+        CHECK(child_a.rule50() == child_b.rule50());
+        const TTEntry* entry_b = tt_history.probe(child_b.key());
+        CHECK(entry_b != nullptr);
+        if (entry_b != nullptr) {
+            CHECK(entry_b->history != history_a);
+            CHECK(entry_b->rule50 == child_b.rule50());
+        }
+
+        // Результат с прогретым чужой историей TT совпадает со свежим TT.
+        TranspositionTable tt_history_fresh(1);
+        const SearchResult shared_res = search(hist_b, history_limits, history_stop, tt_history);
+        const SearchResult fresh_res =
+            search(hist_b, history_limits, history_stop, tt_history_fresh);
+        CHECK(shared_res.score == fresh_res.score);
+
+        // rule50 — часть ключа cutoff: та же доска с другим rule50 обновляет
+        // запись под новое значение счётчика.
+        Position rule_pos;
+        CHECK(rule_pos.set(START_FEN));
+        TranspositionTable tt_rule50(1);
+        SearchLimits rule_limits;
+        rule_limits.depth = 2;
+        std::atomic<bool> rule_stop{false};
+        search(rule_pos, rule_limits, rule_stop, tt_rule50);
+        Position rule_child = rule_pos;
+        rule_child.make_move(rule_pos.move_from_uci("g1f3"));
+        const TTEntry* rule_entry = tt_rule50.probe(rule_child.key());
+        CHECK(rule_entry != nullptr);
+        if (rule_entry != nullptr) {
+            CHECK(rule_entry->rule50 == rule_child.rule50());
+        }
+        Position rule_pos2;
+        CHECK(rule_pos2.set("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 1 1"));
+        search(rule_pos2, rule_limits, rule_stop, tt_rule50);
+        Position rule_child2 = rule_pos2;
+        rule_child2.make_move(rule_pos2.move_from_uci("g1f3"));
+        CHECK(rule_child.key() == rule_child2.key());
+        CHECK(rule_child.rule50() != rule_child2.rule50());
+        const TTEntry* rule_entry2 = tt_rule50.probe(rule_child2.key());
+        CHECK(rule_entry2 != nullptr);
+        if (rule_entry2 != nullptr) {
+            CHECK(rule_entry2->rule50 == rule_child2.rule50());
+        }
+    }
+
+    // Aspiration (depth >= 5), LMR и PV: на depth 6 info-строки продолжаются,
+    // PV легален, счёт ненулевой.
+    {
+        Position asp_pos;
+        CHECK(asp_pos.set(START_FEN));
+        TranspositionTable tt_asp(1);
+        SearchLimits asp_limits;
+        asp_limits.depth = 6;
+        std::atomic<bool> asp_stop{false};
+        SearchInfo last_info;
+        int info_count = 0;
+        const SearchResult asp_res =
+            search(asp_pos, asp_limits, asp_stop, tt_asp, [&](const SearchInfo& info) {
+                last_info = info;
+                ++info_count;
+            });
+        CHECK(asp_res.depth == 6);
+        CHECK(info_count >= 6);
+        CHECK(last_info.depth == 6);
+        CHECK(last_info.score != 0);
+        CHECK(last_info.pv.size() >= 2);
+        Position walk = asp_pos;
+        for (const Move m : last_info.pv) {
+            CHECK(walk.is_legal(m));
+            walk.make_move(m);
         }
     }
 }
