@@ -22,10 +22,15 @@ struct TTEntry {
     Key history = 0;
     int score = 0;
     int depth = -1;
+    // Точное значение счётчика 50 ходов (0..INT_MAX): uint32_t, чтобы
+    // значения >= 255 не сливались с 255. Поле стоит перед best/flag, чтобы
+    // запись осталась ровно 32 байта (см. static_assert ниже).
+    std::uint32_t rule50 = 0;
     Move best = MOVE_NONE;
     std::uint8_t flag = TT_EXACT;
-    std::uint8_t rule50 = 0;
 };
+
+static_assert(sizeof(TTEntry) == 32, "TTEntry должен занимать 32 байта");
 
 // Размер таблицы — наибольшая степень двойки, не превышающая запрошенный
 // объём в мегабайтах: индекс считается как key & mask. Фактический объём

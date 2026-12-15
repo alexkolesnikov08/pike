@@ -115,6 +115,9 @@ void test_fen() {
         "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
         "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1",
         "4k3/8/8/8/8/8/8/4K3 w - - 17 42",
+        // Граничные счётчики FEN: INT_MAX представим и переживает round-trip.
+        "4k3/8/8/8/8/8/8/4K2R w K - 2147483647 1",
+        "4k3/8/8/8/8/8/8/4K2R b K - 2147483647 2147483647",
     };
 
     for (const char* f : fens) {
@@ -147,12 +150,112 @@ void test_fen() {
         "4k3/ppppppppp/8/8/8/8/PPPPPPPP/4K3 w - - 0 1",
         // 7 ферзей при 8 пешках: лишние ферзи не могли появиться.
         "4k3/8/8/8/8/8/PPPPPPPP/QQQQQQQK w - - 0 1",
+        // Дубли символов прав рокировки отвергаются, а не нормализуются.
+        "r3k2r/8/8/8/8/8/8/R3K2R w KK - 0 1",
+        "r3k2r/8/8/8/8/8/8/R3K2R w KQK - 0 1",
+        "r3k2r/8/8/8/8/8/8/R3K2R w qKq - 0 1",
+        "r3k2r/8/8/8/8/8/8/R3K2R w KQkqK - 0 1",
+        // Значения > INT_MAX отвергает from_chars (out_of_range).
+        "4k3/8/8/8/8/8/8/4K3 w - - 2147483648 1",
+        "4k3/8/8/8/8/8/8/4K3 w - - 0 2147483648",
+        "4k3/8/8/8/8/8/8/4K3 w - - 99999999999999999999 1",
+        "4k3/8/8/8/8/8/8/4K3 w - - 0 99999999999999999999",
+        "4k3/8/8/8/8/8/8/4K3 w - - -2147483649 1",
     };
     for (const char* f : bad_fens) {
         Position pos;
         const std::string before = pos.fen();
         CHECK(!pos.set(f));
         CHECK(pos.fen() == before);
+    }
+
+    // Канонические права рокировки (в т.ч. неполный набор и "-") работают.
+    {
+        Position pos;
+        CHECK(pos.set("r3k2r/8/8/8/8/8/8/R3K2R w Kq - 0 1"));
+        CHECK(pos.fen() == "r3k2r/8/8/8/8/8/8/R3K2R w Kq - 0 1");
+        CHECK(pos.castling_rights() == (WHITE_OO | BLACK_OOO));
+        CHECK(pos.set("r3k2r/8/8/8/8/8/8/R3K2R b - - 0 1"));
+        CHECK(pos.castling_rights() == NO_CASTLING);
+    }
+
+    // Насыщение счётчиков rule50/fullmove на INT_MAX: без signed overflow и UB,
+    // unmake возвращает исходную позицию.
+    {
+        constexpr int kIntMax = 2147483647;
+        Position pos;
+
+        CHECK(pos.set("4k3/8/8/8/8/8/8/4K2R w K - 2147483647 1"));
+        const std::string before = pos.fen();
+        const Key before_key = pos.key();
+        const Move quiet = pos.move_from_uci("e1e2");
+        CHECK(quiet != MOVE_NONE);
+        CHECK(pos.is_legal(quiet));
+        pos.make_move(quiet);
+        CHECK(pos.side_to_move() == BLACK);
+        CHECK(pos.rule50() == kIntMax);
+        CHECK(pos.fullmove() == 1);
+        CHECK(pos.key() == pos.compute_key());
+        CHECK(pos.fen() == "4k3/8/8/8/8/8/4K3/7R b - - 2147483647 1");
+        pos.unmake_move(quiet);
+        CHECK(pos.fen() == before);
+        CHECK(pos.key() == before_key);
+        CHECK(pos.rule50() == kIntMax);
+        CHECK(pos.fullmove() == 1);
+
+        // Null move белых тоже насыщает rule50, не меняя fullmove.
+        CHECK(pos.set("4k3/8/8/8/8/8/8/4K3 w - - 2147483647 1"));
+        const std::string null_before = pos.fen();
+        const Key null_key = pos.key();
+        pos.make_null();
+        CHECK(pos.side_to_move() == BLACK);
+        CHECK(pos.rule50() == kIntMax);
+        CHECK(pos.fullmove() == 1);
+        CHECK(pos.key() == pos.compute_key());
+        CHECK(pos.fen() == "4k3/8/8/8/8/8/8/4K3 b - - 2147483647 1");
+        pos.unmake_null();
+        CHECK(pos.fen() == null_before);
+        CHECK(pos.key() == null_key);
+
+        // Ход чёрных при fullmove=INT_MAX насыщает номер хода.
+        CHECK(pos.set("4k3/8/8/8/8/8/8/4K2R b K - 0 2147483647"));
+        const std::string black_before = pos.fen();
+        const Key black_key = pos.key();
+        const Move black_quiet = pos.move_from_uci("e8e7");
+        CHECK(black_quiet != MOVE_NONE);
+        CHECK(pos.is_legal(black_quiet));
+        pos.make_move(black_quiet);
+        CHECK(pos.side_to_move() == WHITE);
+        CHECK(pos.rule50() == 1);
+        CHECK(pos.fullmove() == kIntMax);
+        CHECK(pos.key() == pos.compute_key());
+        CHECK(pos.fen() == "8/4k3/8/8/8/8/8/4K2R w K - 1 2147483647");
+        pos.unmake_move(black_quiet);
+        CHECK(pos.fen() == black_before);
+        CHECK(pos.key() == black_key);
+
+        // Null move чёрных при fullmove=INT_MAX не переполняет счётчик.
+        CHECK(pos.set("4k3/8/8/8/8/8/8/4K2R b K - 0 2147483647"));
+        const std::string black_null_before = pos.fen();
+        const Key black_null_key = pos.key();
+        pos.make_null();
+        CHECK(pos.side_to_move() == WHITE);
+        CHECK(pos.rule50() == 1);
+        CHECK(pos.fullmove() == kIntMax);
+        CHECK(pos.key() == pos.compute_key());
+        pos.unmake_null();
+        CHECK(pos.fen() == black_null_before);
+        CHECK(pos.key() == black_null_key);
+
+        // Сброс rule50 на пешечном ходу не зависит от насыщения.
+        CHECK(pos.set("4k3/8/8/8/8/8/P7/4K3 w - - 2147483647 1"));
+        const Move pawn_move = pos.move_from_uci("a2a3");
+        CHECK(pawn_move != MOVE_NONE && pos.is_legal(pawn_move));
+        pos.make_move(pawn_move);
+        CHECK(pos.rule50() == 0);
+        CHECK(pos.key() == pos.compute_key());
+        pos.unmake_move(pawn_move);
+        CHECK(pos.rule50() == kIntMax);
     }
 }
 
@@ -223,6 +326,7 @@ void test_zobrist_and_undo() {
 }
 
 void test_tt_and_null_move() {
+    static_assert(sizeof(TTEntry) == 32);
     TranspositionTable tt(1);
     CHECK(tt.probe(12345) == nullptr);
     const Move e2e4 = make_move(make_square(FILE_E, RANK_2), make_square(FILE_E, RANK_4));
@@ -242,12 +346,29 @@ void test_tt_and_null_move() {
     entry = tt.probe(111);
     CHECK(entry != nullptr && entry->depth == 5 && entry->score == 42);
     CHECK(entry != nullptr && entry->history == 0xABCDEF);
-    // Равная глубина обновляет запись; rule50 зажимается в uint8.
+    // Равная глубина обновляет запись; rule50 (uint32) хранится точно.
     tt.store(111, 0x1234, 5, 99, TT_LOWER, MOVE_NONE, 300);
     entry = tt.probe(111);
     CHECK(entry != nullptr && entry->score == 99 && entry->flag == TT_LOWER);
     CHECK(entry != nullptr && entry->history == 0x1234);
-    CHECK(entry != nullptr && entry->rule50 == 255);
+    CHECK(entry != nullptr && entry->rule50 == 300);
+    // Значения 300 и 255 не должны сливаться в одно.
+    tt.store(112, 0, 5, 1, TT_EXACT, MOVE_NONE, 255);
+    tt.store(113, 0, 5, 1, TT_EXACT, MOVE_NONE, 300);
+    const TTEntry* e255 = tt.probe(112);
+    const TTEntry* e300 = tt.probe(113);
+    CHECK(e255 != nullptr && e255->rule50 == 255);
+    CHECK(e300 != nullptr && e300->rule50 == 300);
+    CHECK(e255 != nullptr && e300 != nullptr && e255->rule50 != e300->rule50);
+    // INT_MAX хранится без потерь и сравнивается как int (search.cpp).
+    tt.store(111, 0x1234, 5, 100, TT_EXACT, MOVE_NONE, 2147483647);
+    entry = tt.probe(111);
+    CHECK(entry != nullptr && entry->rule50 == 2147483647U);
+    CHECK(entry != nullptr && static_cast<int>(entry->rule50) == 2147483647);
+    // Отрицательное значение вне контракта зажимается в 0.
+    tt.store(111, 0x1234, 5, 101, TT_EXACT, MOVE_NONE, -1);
+    entry = tt.probe(111);
+    CHECK(entry != nullptr && entry->rule50 == 0);
     tt.clear();
     CHECK(tt.probe(111) == nullptr);
     tt.resize(2);
@@ -468,6 +589,40 @@ void test_move_parsing() {
     CHECK(pos.fen() == before_fen);
     CHECK(pos.key() == before_key);
 
+    // Превращение всеми фигурами n/b/r/q: разбор, легальность, make/unmake,
+    // фигура на поле, ключ и FEN round-trip.
+    {
+        const char promo_chars[] = {'n', 'b', 'r', 'q'};
+        const PieceType promo_types[] = {KNIGHT, BISHOP, ROOK, QUEEN};
+        Position promo_pos;
+        CHECK(promo_pos.set("4k3/P7/8/8/8/8/8/4K3 w - - 0 1"));
+        const std::string start_fen = promo_pos.fen();
+        const Key start_key = promo_pos.key();
+        for (int i = 0; i < 4; ++i) {
+            std::string uci = "a7a8";
+            uci += promo_chars[i];
+            const Move m = promo_pos.move_from_uci(uci);
+            CHECK(m != MOVE_NONE);
+            CHECK(move_flag(m) == PROMOTION);
+            CHECK(promotion_type(m) == promo_types[i]);
+            CHECK(promo_pos.is_legal(m));
+            promo_pos.make_move(m);
+            const Piece promoted = make_piece(WHITE, promo_types[i]);
+            const Square a7 = make_square(FILE_A, RANK_7);
+            CHECK(promo_pos.piece_on(SQ_A8) == promoted);
+            CHECK(promo_pos.piece_on(a7) == NO_PIECE);
+            CHECK(promo_pos.key() == promo_pos.compute_key());
+            std::string expected_fen(1, piece_char(promoted));
+            expected_fen += "3k3/8/8/8/8/8/8/4K3 b - - 0 1";
+            CHECK(promo_pos.fen() == expected_fen);
+            promo_pos.unmake_move(m);
+            CHECK(promo_pos.fen() == start_fen);
+            CHECK(promo_pos.key() == start_key);
+            CHECK(promo_pos.piece_on(a7) == W_PAWN);
+            CHECK(promo_pos.piece_on(SQ_A8) == NO_PIECE);
+        }
+    }
+
     CHECK(pos.set("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1"));
     const Move ep = pos.move_from_uci("e5d6");
     CHECK(move_flag(ep) == EN_PASSANT);
@@ -483,6 +638,125 @@ void test_move_parsing() {
     const Move long_castle = pos.move_from_uci("e8c8");
     CHECK(move_flag(long_castle) == CASTLING);
     CHECK(pos.is_legal(long_castle));
+
+    // Рокировка: легальные ходы и make/unmake для обеих сторон.
+    {
+        Position castle;
+        CHECK(castle.set("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1"));
+        const std::string start_fen = castle.fen();
+        const Key start_key = castle.key();
+
+        const Move oo = castle.move_from_uci("e1g1");
+        CHECK(oo != MOVE_NONE && move_flag(oo) == CASTLING && castle.is_legal(oo));
+        castle.make_move(oo);
+        CHECK(castle.piece_on(SQ_G1) == W_KING);
+        CHECK(castle.piece_on(SQ_F1) == W_ROOK);
+        CHECK(castle.piece_on(SQ_E1) == NO_PIECE);
+        CHECK(castle.piece_on(SQ_H1) == NO_PIECE);
+        CHECK(castle.castling_rights() == (BLACK_OO | BLACK_OOO));
+        CHECK(castle.key() == castle.compute_key());
+        CHECK(castle.fen() == "r3k2r/8/8/8/8/8/8/R4RK1 b kq - 1 1");
+        castle.unmake_move(oo);
+        CHECK(castle.fen() == start_fen);
+        CHECK(castle.key() == start_key);
+
+        const Move ooo = castle.move_from_uci("e1c1");
+        CHECK(ooo != MOVE_NONE && move_flag(ooo) == CASTLING && castle.is_legal(ooo));
+        castle.make_move(ooo);
+        CHECK(castle.piece_on(SQ_C1) == W_KING);
+        CHECK(castle.piece_on(SQ_D1) == W_ROOK);
+        CHECK(castle.piece_on(SQ_A1) == NO_PIECE);
+        CHECK(castle.piece_on(SQ_E1) == NO_PIECE);
+        CHECK(castle.castling_rights() == (BLACK_OO | BLACK_OOO));
+        CHECK(castle.key() == castle.compute_key());
+        CHECK(castle.fen() == "r3k2r/8/8/8/8/8/8/2KR3R b kq - 1 1");
+        castle.unmake_move(ooo);
+        CHECK(castle.fen() == start_fen);
+        CHECK(castle.key() == start_key);
+
+        CHECK(castle.set("r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1"));
+        const std::string black_start_fen = castle.fen();
+        const Key black_start_key = castle.key();
+        const Move black_oo = castle.move_from_uci("e8g8");
+        CHECK(black_oo != MOVE_NONE && move_flag(black_oo) == CASTLING);
+        CHECK(castle.is_legal(black_oo));
+        castle.make_move(black_oo);
+        CHECK(castle.piece_on(SQ_G8) == B_KING);
+        CHECK(castle.piece_on(SQ_F8) == B_ROOK);
+        CHECK(castle.castling_rights() == (WHITE_OO | WHITE_OOO));
+        CHECK(castle.key() == castle.compute_key());
+        CHECK(castle.fen() == "r4rk1/8/8/8/8/8/8/R3K2R w KQ - 1 2");
+        castle.unmake_move(black_oo);
+        CHECK(castle.fen() == black_start_fen);
+        CHECK(castle.key() == black_start_key);
+    }
+
+    // Рокировка запрещена под шахом, через битое поле, на битое поле,
+    // при занятых клетках и без соответствующего права.
+    {
+        Position castle;
+        // Белый король под шахом ладьи e2.
+        CHECK(castle.set("4k3/8/8/8/8/8/4r3/R3K2R w KQ - 0 1"));
+        const Move oo = castle.move_from_uci("e1g1");
+        const Move ooo = castle.move_from_uci("e1c1");
+        CHECK(oo != MOVE_NONE && move_flag(oo) == CASTLING);
+        CHECK(ooo != MOVE_NONE && move_flag(ooo) == CASTLING);
+        CHECK(!castle.is_legal(oo));
+        CHECK(!castle.is_legal(ooo));
+
+        // Битая клетка f1 на пути короля (королевский фланг); ферзевый легален.
+        CHECK(castle.set("4k3/8/8/8/8/8/5r2/R3K2R w KQ - 0 1"));
+        CHECK(!castle.is_legal(castle.move_from_uci("e1g1")));
+        CHECK(castle.is_legal(castle.move_from_uci("e1c1")));
+
+        // Битая клетка g1 (пункт назначения короля).
+        CHECK(castle.set("4k3/8/8/8/8/8/6r1/R3K2R w KQ - 0 1"));
+        CHECK(!castle.is_legal(castle.move_from_uci("e1g1")));
+
+        // Битая клетка d1 на пути короля (ферзевый фланг).
+        CHECK(castle.set("4k3/8/8/8/8/8/3r4/R3K2R w KQ - 0 1"));
+        CHECK(!castle.is_legal(castle.move_from_uci("e1c1")));
+
+        // Битая клетка c1 (пункт назначения короля).
+        CHECK(castle.set("4k3/8/8/8/8/8/2r5/R3K2R w KQ - 0 1"));
+        CHECK(!castle.is_legal(castle.move_from_uci("e1c1")));
+
+        // Занятые клетки на пути/пункте назначения.
+        CHECK(castle.set("4k3/8/8/8/8/8/8/R3KB1R w KQ - 0 1"));
+        const Move blocked_oo = castle.move_from_uci("e1g1");
+        CHECK(blocked_oo != MOVE_NONE && move_flag(blocked_oo) == CASTLING);
+        CHECK(!castle.is_legal(blocked_oo));
+        CHECK(castle.set("4k3/8/8/8/8/8/8/RN2K2R w KQ - 0 1"));
+        const Move blocked_ooo = castle.move_from_uci("e1c1");
+        CHECK(blocked_ooo != MOVE_NONE && move_flag(blocked_ooo) == CASTLING);
+        CHECK(!castle.is_legal(blocked_ooo));
+
+        // Права отсутствуют в FEN, хотя фигуры стоят на исходных клетках.
+        CHECK(castle.set("r3k2r/8/8/8/8/8/8/R3K2R w - - 0 1"));
+        const Move no_rights_oo = castle.move_from_uci("e1g1");
+        const Move no_rights_ooo = castle.move_from_uci("e1c1");
+        CHECK(no_rights_oo != MOVE_NONE && move_flag(no_rights_oo) == CASTLING);
+        CHECK(no_rights_ooo != MOVE_NONE && move_flag(no_rights_ooo) == CASTLING);
+        CHECK(!castle.is_legal(no_rights_oo));
+        CHECK(!castle.is_legal(no_rights_ooo));
+    }
+
+    // Связанная пешка: взятие на проходе оставило бы короля под шахом ладьи
+    // по 5-й горизонтали, поэтому оно нелегально.
+    {
+        Position pinned;
+        CHECK(pinned.set("8/8/8/K2pP2r/8/8/8/7k w - d6 0 1"));
+        const std::string before_pinned_fen = pinned.fen();
+        const Key before_pinned_key = pinned.key();
+        const Move ep_pinned = pinned.move_from_uci("e5d6");
+        CHECK(ep_pinned != MOVE_NONE && move_flag(ep_pinned) == EN_PASSANT);
+        CHECK(!pinned.is_legal(ep_pinned));
+        CHECK(!pinned.ep_is_capturable());
+        CHECK(pinned.fen() == before_pinned_fen);
+        CHECK(pinned.key() == before_pinned_key);
+        CHECK(pinned.piece_on(make_square(FILE_E, RANK_5)) == W_PAWN);
+        CHECK(pinned.piece_on(make_square(FILE_D, RANK_5)) == B_PAWN);
+    }
 }
 
 void run_perft_cases(const PerftCase* cases, std::size_t count) {

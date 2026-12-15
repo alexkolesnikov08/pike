@@ -5,6 +5,7 @@
 #include <array>
 #include <cassert>
 #include <charconv>
+#include <limits>
 #include <sstream>
 
 namespace pike {
@@ -60,11 +61,21 @@ bool parse_int(std::string_view text, int min_value, int& out) {
     }
     int value = 0;
     const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+    // Значения > INT_MAX дают result_out_of_range и отвергаются.
     if (result.ec != std::errc{} || result.ptr != text.data() + text.size() || value < min_value) {
         return false;
     }
     out = value;
     return true;
+}
+
+// Счётчики FEN имеют тип int. Инкремент насыщается на INT_MAX вместо
+// переполнения: это исключает UB, сохраняет представимость граничных позиций
+// и делает round-trip FEN предсказуемым (INT_MAX остаётся INT_MAX).
+void saturating_increment(int& value) {
+    if (value < std::numeric_limits<int>::max()) {
+        ++value;
+    }
 }
 
 } // namespace
@@ -222,22 +233,27 @@ bool Position::parse_fen(std::string_view fen) {
 
     if (castling_text != "-") {
         for (const char c : castling_text) {
+            int right = NO_CASTLING;
             switch (c) {
             case 'K':
-                castling_ |= WHITE_OO;
+                right = WHITE_OO;
                 break;
             case 'Q':
-                castling_ |= WHITE_OOO;
+                right = WHITE_OOO;
                 break;
             case 'k':
-                castling_ |= BLACK_OO;
+                right = BLACK_OO;
                 break;
             case 'q':
-                castling_ |= BLACK_OOO;
+                right = BLACK_OOO;
                 break;
             default:
                 return false;
             }
+            if ((castling_ & right) != 0) {
+                return false; // повтор символа права (KK, KQK) не нормализуем
+            }
+            castling_ |= right;
         }
     }
 
@@ -514,7 +530,11 @@ void Position::make_move(Move m) {
         ep_ = Square((from + to) / 2);
     }
 
-    rule50_ = (pt == PAWN || captured != NO_PIECE) ? 0 : rule50_ + 1;
+    if (pt == PAWN || captured != NO_PIECE) {
+        rule50_ = 0;
+    } else {
+        saturating_increment(rule50_);
+    }
 
     side_ = them;
     key_ ^= Zobrist::side;
@@ -523,7 +543,7 @@ void Position::make_move(Move m) {
         key_ ^= Zobrist::en_passant[file_of(ep_)];
     }
     if (us == BLACK) {
-        ++fullmove_;
+        saturating_increment(fullmove_);
     }
 
 #ifdef PIKE_VERIFY
@@ -597,9 +617,11 @@ void Position::make_null() {
     ep_ = NO_SQUARE;
     side_ = ~side_;
     key_ ^= Zobrist::side;
-    ++rule50_; // null move — тихий полуход, приближает 50-ходовую ничью
+    // null move — тихий полуход, приближает 50-ходовую ничью
+    saturating_increment(rule50_);
     if (side_ == WHITE) {
-        ++fullmove_; // полноценный номер хода вырос после хода чёрных
+        // полноценный номер хода вырос после хода чёрных
+        saturating_increment(fullmove_);
     }
 
 #ifdef PIKE_VERIFY

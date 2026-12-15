@@ -52,7 +52,9 @@ void TranspositionTable::store(Key key, Key history, int depth, int score, int f
     entry.score = score;
     entry.flag = static_cast<std::uint8_t>(flag);
     entry.best = best;
-    entry.rule50 = static_cast<std::uint8_t>(std::clamp(rule50, 0, 255));
+    // rule50 — неотрицательный int (<= INT_MAX), поэтому uint32_t хранит его
+    // без потерь; отрицательные значения (вне контракта) зажимаем в 0.
+    entry.rule50 = static_cast<std::uint32_t>(std::max(rule50, 0));
 }
 
 } // namespace pike
