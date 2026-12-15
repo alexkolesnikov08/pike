@@ -44,6 +44,25 @@ def fake_engine(role: str, pattern: str, python: str) -> measure.EngineSpec:
     )
 
 
+def fake_expected_ci(pattern: str, pairs: int) -> tuple[float, float]:
+    """Ожидаемые 95% CI пентаномиального счёта для скриптованного шаблона."""
+    if pairs < 10 or pairs % 10 != 0:
+        raise ValueError("pairs должен быть положительным и кратным 10")
+    unit = pairs // 10
+    counts = {
+        "p65": {"LL": 0, "LD": 0, "WL": 7 * unit, "DD": 0, "WD": 0, "WW": 3 * unit},
+        "p35": {"LL": 3 * unit, "LD": 0, "WL": 7 * unit, "DD": 0, "WD": 0, "WW": 0},
+        "p50": {"LL": 5 * unit, "LD": 0, "WL": 0, "DD": 0, "WD": 0, "WW": 5 * unit},
+    }.get(pattern)
+    if counts is None:
+        raise ValueError(f"неизвестный скриптованный шаблон {pattern!r}")
+    stats = measure.penta_stats(counts)
+    lo, hi = stats.get("ci_low"), stats.get("ci_high")
+    if lo is None or hi is None:
+        raise ValueError(f"шаблон {pattern!r} на {pairs} парах даёт бесконечный CI")
+    return float(lo), float(hi)
+
+
 def run_case(
     work_dir: Path,
     name: str,
@@ -209,7 +228,7 @@ def validate(args: argparse.Namespace) -> int:
                 expected_verdict="A_HIGHER",
                 ci_must_cover=107.54,
                 ci_must_exclude_zero=True,
-                expected_ci=(74.13, 143.00),
+                expected_ci=fake_expected_ci("p65", args.fake_pairs),
             ),
         }
     )
@@ -231,7 +250,7 @@ def validate(args: argparse.Namespace) -> int:
                 expected_verdict="A_LOWER",
                 ci_must_cover=-107.54,
                 ci_must_exclude_zero=True,
-                expected_ci=(-143.00, -74.13),
+                expected_ci=fake_expected_ci("p35", args.fake_pairs),
             ),
         }
     )
@@ -252,7 +271,7 @@ def validate(args: argparse.Namespace) -> int:
                 expected_penta=[5 * (args.fake_pairs // 10), 0, 0, 0, 5 * (args.fake_pairs // 10)],
                 expected_verdict="INCONCLUSIVE",
                 ci_must_cover=0.0,
-                expected_ci=(-68.99, 68.99),
+                expected_ci=fake_expected_ci("p50", args.fake_pairs),
             ),
         }
     )

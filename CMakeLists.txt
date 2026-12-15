@@ -14,6 +14,8 @@ endif()
 option(PIKE_SANITIZE "Собрать с ASan/UBSan" OFF)
 option(PIKE_VERIFY "Проверять инварианты после каждого хода" OFF)
 
+find_package(Threads REQUIRED)
+
 add_library(pike_core STATIC
     src/bitboard.cpp
     src/zobrist.cpp
@@ -25,6 +27,7 @@ add_library(pike_core STATIC
     src/tt.cpp
 )
 target_include_directories(pike_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(pike_core PUBLIC Threads::Threads)
 
 add_executable(pike
     src/main.cpp
@@ -59,9 +62,6 @@ if(PIKE_SANITIZE)
     target_link_options(pike_core PUBLIC -fsanitize=address,undefined)
     target_link_options(pike PUBLIC -fsanitize=address,undefined)
 endif()
-
-find_package(Threads REQUIRED)
-target_link_libraries(pike PRIVATE Threads::Threads)
 
 include(CTest)
 if(BUILD_TESTING)
