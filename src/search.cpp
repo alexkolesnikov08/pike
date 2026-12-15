@@ -59,7 +59,12 @@ class Searcher {
         const auto clamp_ms = [&](long long value) {
             return value < 0 ? value : std::min(value, kMaxTimeoutMs);
         };
-        if (limits_.movetime >= 0) {
+        if (limits_.infinite) {
+            // go infinite: явные movetime/soft/hard игнорируются, поиск
+            // ограничивает только внешний stop.
+            soft_ms_ = -1;
+            hard_ms_ = -1;
+        } else if (limits_.movetime >= 0) {
             // Явный movetime: soft-гейт не нужен, работаем до hard=movetime.
             soft_ms_ = -1;
             hard_ms_ = clamp_ms(limits_.movetime);
@@ -99,12 +104,15 @@ class Searcher {
 
     SearchResult run() {
         start_ = Clock::now();
-        const int max_depth = limits_.depth > 0
-                                  ? limits_.depth
-                                  : (limits_.movetime >= 0 || limits_.soft_time >= 0 ||
-                                             limits_.hard_time >= 0 || limits_.infinite
-                                         ? 64
-                                         : 6);
+        const int max_depth =
+            limits_.infinite
+                ? 64
+                : (limits_.depth > 0
+                       ? limits_.depth
+                       : (limits_.movetime >= 0 || limits_.soft_time >= 0 ||
+                                  limits_.hard_time >= 0 || limits_.nodes > 0
+                              ? 64
+                              : 6));
         const Move fallback = first_legal_move();
         SearchResult result;
         result.best = fallback;
@@ -191,7 +199,7 @@ class Searcher {
                 on_info_(info);
             }
 
-            if (std::abs(score) > MATE - MAX_PLY) {
+            if (!limits_.infinite && std::abs(score) > MATE - MAX_PLY) {
                 break;
             }
         }
@@ -274,18 +282,41 @@ class Searcher {
         return false;
     }
 
-    DrawKind draw_kind() const {
+    // TT3: по соглашению движка rule50 >= 100 — автоматическая ничья
+    // (FIDE-claimable 50-move не реализуем), но мат имеет приоритет: вызывающий
+    // код проверяет мат до возврата 0. Историческое повторение на корне
+    // (ply == 0) ничьей не считается; глубже корня повторения ловятся.
+    DrawKind draw_kind(int ply) const {
         if (pos_.rule50() >= 100) {
             return DrawKind::Fifty;
         }
         if (insufficient_material()) {
             return DrawKind::Material;
         }
-        const auto it = repetition_counts_.find(pos_.key());
-        if (it != repetition_counts_.end() && it->second >= 2) {
-            return DrawKind::Repetition;
+        if (ply > 0) {
+            const auto it = repetition_counts_.find(pos_.key());
+            if (it != repetition_counts_.end() && it->second >= 2) {
+                return DrawKind::Repetition;
+            }
         }
         return DrawKind::None;
+    }
+
+    // Возвращает true, если узел ничейный/терминальный по draw_kind.
+    // Мат приоритетнее любой ничьей (в т.ч. rule50 >= 100).
+    bool resolve_draw(DrawKind kind, int ply, bool& rep_dependent, int& value) {
+        if (kind == DrawKind::None) {
+            return false;
+        }
+        if (pos_.in_check() && !has_legal_move()) {
+            value = -MATE + ply;
+            return true;
+        }
+        // Для NMP важно, что результат зависит не только от повторения, но и
+        // от 50-ходовой/материальной ничьей: null-поиск увеличивает rule50.
+        rep_dependent = true;
+        value = 0;
+        return true;
     }
 
     bool has_non_pawn_material(Color c) const {
@@ -307,6 +338,8 @@ class Searcher {
         return MOVE_NONE;
     }
 
+    // Не меняет repetition_counts_/rep_context_: используется в т.ч. для
+    // проверки мата/пата до обработки ничьих и в futility-гардах.
     bool has_legal_move() {
         MoveList list;
         generate_pseudo_legal(pos_, list);
@@ -346,7 +379,8 @@ class Searcher {
         if (stopped_) {
             return true;
         }
-        if (limits_.nodes > 0 && nodes_ >= static_cast<std::uint64_t>(limits_.nodes)) {
+        if (!limits_.infinite && limits_.nodes > 0 &&
+            nodes_ >= static_cast<std::uint64_t>(limits_.nodes)) {
             stopped_ = true;
             return true;
         }
@@ -392,18 +426,25 @@ class Searcher {
     int qsearch(int alpha, int beta, int ply, bool& rep_dependent) {
         rep_dependent = false;
         if (ply >= MAX_PLY - 1) {
-            pv_length_[ply] = ply;
+            if (ply < MAX_PLY) {
+                pv_length_[ply] = ply;
+            }
+            int value = 0;
+            if (resolve_draw(draw_kind(ply), ply, rep_dependent, value)) {
+                return value;
+            }
+            const bool in_check = pos_.in_check();
+            if (!has_legal_move()) {
+                return in_check ? -MATE + ply : 0;
+            }
             return evaluate(pos_);
         }
 
         pv_length_[ply] = ply;
 
-        const DrawKind kind = draw_kind();
-        if (kind != DrawKind::None) {
-            if (kind == DrawKind::Repetition) {
-                rep_dependent = true;
-            }
-            return 0;
+        int draw_value = 0;
+        if (resolve_draw(draw_kind(ply), ply, rep_dependent, draw_value)) {
+            return draw_value;
         }
 
         if (node_limit_before_increment()) {
@@ -418,6 +459,10 @@ class Searcher {
         if (!in_check) {
             const int stand_pat = evaluate(pos_);
             if (stand_pat >= beta) {
+                // Патовая позиция не может дать stand-pat/beta cutoff.
+                if (!has_legal_move()) {
+                    return 0;
+                }
                 return beta;
             }
             if (stand_pat > alpha) {
@@ -455,26 +500,40 @@ class Searcher {
             }
         }
 
-        if (in_check && legal == 0) {
-            return -MATE + ply;
+        if (in_check) {
+            if (legal == 0) {
+                return -MATE + ply;
+            }
+        } else if (legal == 0 && !has_legal_move()) {
+            // Ни взятий, ни тихих легальных ходов — пат, оценка 0.
+            return 0;
         }
         return alpha;
     }
 
     int negamax(int depth, int alpha, int beta, int ply, bool& rep_dependent) {
         rep_dependent = false;
-        pv_length_[ply] = ply;
 
         if (ply >= MAX_PLY - 1) {
+            if (ply < MAX_PLY) {
+                pv_length_[ply] = ply;
+            }
+            int value = 0;
+            if (resolve_draw(draw_kind(ply), ply, rep_dependent, value)) {
+                return value;
+            }
+            const bool in_check = pos_.in_check();
+            if (!has_legal_move()) {
+                return in_check ? -MATE + ply : 0;
+            }
             return evaluate(pos_);
         }
 
-        const DrawKind kind = draw_kind();
-        if (kind != DrawKind::None) {
-            if (kind == DrawKind::Repetition) {
-                rep_dependent = true;
-            }
-            return 0;
+        pv_length_[ply] = ply;
+
+        int draw_value = 0;
+        if (resolve_draw(draw_kind(ply), ply, rep_dependent, draw_value)) {
+            return draw_value;
         }
 
         const bool in_check = pos_.in_check();
@@ -542,6 +601,12 @@ class Searcher {
             }
             constexpr int kNullReduction = 2;
             do_null();
+            // null_rep включает зависимость от повторения, 50-ходового правила
+            // и недостаточного материала: null-ход увеличивает rule50, поэтому
+            // null-поиск может сам дойти до rule50 >= 100 и вернуть 0. Такой
+            // результат нельзя принимать за NMP-cutoff. Выбран флаг зависимости
+            // (в resolve_draw), а не грубый гард по глубине, чтобы не отключать
+            // обычный NMP вдали от rule50.
             bool null_rep = false;
             const int null_score =
                 -negamax(depth - 1 - kNullReduction, -beta, -beta + 1, ply + 1, null_rep);
@@ -680,12 +745,20 @@ class Searcher {
         if (legal == 0) {
             return in_check ? -MATE + ply : 0;
         }
-        if (best == -INF) {
-            // Все тихие ходы отсечены futility на d1; это fail-low оценка.
+        if (best == -INF && !futility_pruned) {
+            // Защитный путь: без futility все легальные ходы должны были
+            // получить оценку.
             return futility_base;
         }
+        if (futility_pruned) {
+            // Отсечённые тихие ходы ограничены сверху futility_base + 300;
+            // возвращаем согласованную fail-soft верхнюю границу, не ниже
+            // оценки уже просмотренных ходов. TT при futility_pruned не пишем.
+            const int upper = std::min(alpha, futility_base + 300);
+            return std::max(best, upper);
+        }
 
-        if (!rep_dependent && !futility_pruned) {
+        if (!rep_dependent) {
             const int flag =
                 best <= original_alpha ? TT_UPPER : (best >= beta ? TT_LOWER : TT_EXACT);
             tt_.store(key, rep_context_, depth, score_to_tt(best, ply), flag, best_move,
