@@ -221,8 +221,11 @@ def cmd_run(args: argparse.Namespace) -> int:
             + f"-{args.movetime_ms}ms-" + dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
         )
     )
-    if out_dir.exists() and any(out_dir.iterdir()):
-        raise FileExistsError(f"каталог уже не пуст: {out_dir}")
+    if out_dir.exists():
+        if not out_dir.is_dir():
+            raise FileExistsError(f"путь результата существует и не является каталогом: {out_dir}")
+        if any(out_dir.iterdir()):
+            raise FileExistsError(f"каталог уже не пуст: {out_dir}")
     out_dir.mkdir(parents=True, exist_ok=True)
     engine_spec = measure.EngineSpec(
         name=args.engine_name,

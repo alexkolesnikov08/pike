@@ -123,9 +123,12 @@ def run_ordo(
         "-c",
         str(out_dir / "ordo.csv"),
     ]
-    proc = __import__("subprocess").run(
-        argv, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=600
-    )
+    try:
+        proc = __import__("subprocess").run(
+            argv, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=600
+        )
+    except __import__("subprocess").TimeoutExpired as exc:
+        raise RuntimeError("Ordo не завершился за 600 с") from exc
     (out_dir / "ordo.log").write_text(
         "".join(shlex.quote(x) + " " for x in argv) + "\n" + proc.stdout + proc.stderr,
         encoding="utf-8",
@@ -428,6 +431,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             delta = None if declared is None else info["rating"] - declared
             within = None
             if declared is not None:
+                assert delta is not None
                 # Ordo ERROR — полуширина 95% CI; допускаем совпадение в пределах CI.
                 within = info["error"] is None or abs(delta) <= info["error"]
             ref_drift.append(
@@ -502,11 +506,17 @@ def cmd_run(args: argparse.Namespace) -> int:
                 lines.append(f"- {item['name']}: ошибка — {item['error']}")
                 continue
             err = "-" if item["error_95"] is None else f"±{item['error_95']:.1f}"
-            lines.append(
-                f"- {item['name']}: объявлено {item['declared_elo']}, измерено "
-                f"{item['measured_elo']:.1f} {err}, Δ={item['delta']:+.1f}, "
-                f"в пределах 95% CI: {'да' if item['within_ci'] else 'НЕТ'}"
-            )
+            if item.get("delta") is None:
+                lines.append(
+                    f"- {item['name']}: baseline не задан, измерено "
+                    f"{item['measured_elo']:.1f} {err}; дрейф не проверить"
+                )
+            else:
+                lines.append(
+                    f"- {item['name']}: объявлено {item['declared_elo']}, измерено "
+                    f"{item['measured_elo']:.1f} {err}, Δ={item['delta']:+.1f}, "
+                    f"в пределах 95% CI: {'да' if item['within_ci'] else 'НЕТ'}"
+                )
         lines.append(f"- Итог дрейфа: {'OK' if drift['ok'] else 'FAIL'}")
     lines += ["", f"Ordo: `{work_dir / 'ordo.txt'}`", ""]
     (work_dir / "report.md").write_text("\n".join(lines), encoding="utf-8")
