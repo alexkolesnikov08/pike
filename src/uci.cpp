@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -39,6 +40,31 @@ long long elapsed_ms(Clock::time_point start) {
     return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
 }
 
+std::string lower_ascii(std::string_view text) {
+    std::string out(text);
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    return out;
+}
+
+bool parse_int64_strict(std::string_view text, long long& out) {
+    if (text.empty()) {
+        return false;
+    }
+    long long value = 0;
+    const char* begin = text.data();
+    const char* end = begin + text.size();
+    const auto result = std::from_chars(begin, end, value);
+    if (result.ec != std::errc{} || result.ptr != end) {
+        return false;
+    }
+    out = value;
+    return true;
+}
+
 } // namespace
 
 UCI::UCI() = default;
@@ -57,14 +83,14 @@ void UCI::cmd_uci() {
 
 void UCI::cmd_setoption(std::istringstream& is) {
     std::string token;
-    if (!(is >> token) || token != "name") {
+    if (!(is >> token) || lower_ascii(token) != "name") {
         return;
     }
     std::string name;
     std::string value;
     std::string part;
     while (is >> part) {
-        if (part == "value") {
+        if (lower_ascii(part) == "value") {
             is >> value;
             break;
         }
@@ -73,7 +99,7 @@ void UCI::cmd_setoption(std::istringstream& is) {
         }
         name += part;
     }
-    if (name != "Hash") {
+    if (lower_ascii(name) != "hash") {
         return;
     }
     int mb = 0;
@@ -106,31 +132,35 @@ void UCI::cmd_display() {
 }
 
 void UCI::cmd_position(std::istringstream& is) {
-    stop_search(false);
-
     std::string token;
     if (!(is >> token)) {
+        send("info string expected startpos or fen");
         return;
     }
 
     Position next;
-    std::string moves_token;
+    bool has_moves = false;
+    const std::string keyword = lower_ascii(token);
 
-    if (token == "startpos") {
+    if (keyword == "startpos") {
         if (!next.set(START_FEN)) {
             send("info string failed to set startpos");
             return;
         }
-        if (is >> moves_token && moves_token != "moves") {
-            send("info string unexpected token after startpos: " + moves_token);
-            return;
+        std::string after;
+        if (is >> after) {
+            if (lower_ascii(after) != "moves") {
+                send("info string unexpected token after startpos: " + after);
+                return;
+            }
+            has_moves = true;
         }
-    } else if (token == "fen") {
+    } else if (keyword == "fen") {
         std::string fen;
         std::string part;
         while (is >> part) {
-            if (part == "moves") {
-                moves_token = part;
+            if (lower_ascii(part) == "moves") {
+                has_moves = true;
                 break;
             }
             if (!fen.empty()) {
@@ -147,7 +177,7 @@ void UCI::cmd_position(std::istringstream& is) {
         return;
     }
 
-    if (moves_token == "moves") {
+    if (has_moves) {
         while (is >> token) {
             const Move m = next.move_from_uci(token);
             if (m == MOVE_NONE || !next.is_legal(m)) {
@@ -158,12 +188,18 @@ void UCI::cmd_position(std::istringstream& is) {
         }
     }
 
+    // Команда валидна целиком: только теперь можно остановить активный поиск
+    // и заменить позицию. Ошибочный ввод не должен убивать go infinite.
+    stop_search(false);
     pos_ = std::move(next);
 }
 
 void UCI::start_search(const Limits& limits) {
     stop_search(true);
-    suppress_bestmove_.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(bestmove_mutex_);
+        suppress_bestmove_ = false;
+    }
     stop_.store(false, std::memory_order_release);
 
     const Position snapshot = pos_;
@@ -177,8 +213,7 @@ void UCI::start_search(const Limits& limits) {
         // P3 time management: soft проверяется между итерациями, hard —
         // в поиске каждые 1024 узла. База: usable/20 + inc/2,
         // hard <= min(3*soft, 0.81*usable); оставляем Move Overhead.
-        if (!search_limits.infinite && search_limits.movetime < 0 && search_limits.depth <= 0 &&
-            search_limits.nodes <= 0) {
+        if (!search_limits.infinite && search_limits.movetime < 0) {
             const Color us = snapshot.side_to_move();
             constexpr long long kMaxClock = 24LL * 60 * 60 * 1000; // сатурация 24 ч
             const long long raw_remaining = us == WHITE ? limits.wtime : limits.btime;
@@ -241,8 +276,11 @@ void UCI::start_search(const Limits& limits) {
             }
         }
 
-        if (!suppress_bestmove_.load(std::memory_order_acquire)) {
-            send("bestmove " + move_to_uci(result.best));
+        {
+            std::lock_guard<std::mutex> lock(bestmove_mutex_);
+            if (!suppress_bestmove_) {
+                send("bestmove " + move_to_uci(result.best));
+            }
         }
     });
 }
@@ -250,7 +288,8 @@ void UCI::start_search(const Limits& limits) {
 void UCI::stop_search(bool emit_bestmove) {
     if (search_thread_.joinable()) {
         if (!emit_bestmove) {
-            suppress_bestmove_.store(true, std::memory_order_release);
+            std::lock_guard<std::mutex> lock(bestmove_mutex_);
+            suppress_bestmove_ = true;
         }
         stop_.store(true, std::memory_order_release);
         search_thread_.join();
@@ -262,37 +301,71 @@ void UCI::cmd_go(std::istringstream& is) {
     bool ponder = false;
     std::string token;
     while (is >> token) {
-        if (token == "infinite") {
+        const std::string keyword = lower_ascii(token);
+        if (keyword == "infinite") {
             limits.infinite = true;
-        } else if (token == "ponder") {
+        } else if (keyword == "ponder") {
             ponder = true;
-        } else if (token == "wtime" || token == "btime" || token == "winc" || token == "binc" ||
-                   token == "movetime" || token == "movestogo" || token == "depth" ||
-                   token == "nodes" || token == "mate") {
-            long long value = 0;
-            if (!(is >> value)) {
-                break;
+        } else if (keyword == "searchmoves") {
+            send("info string searchmoves not supported");
+            return;
+        } else if (keyword == "mate") {
+            send("info string mate not supported");
+            return;
+        } else if (keyword == "wtime" || keyword == "btime" || keyword == "winc" ||
+                   keyword == "binc" || keyword == "movetime" || keyword == "movestogo" ||
+                   keyword == "depth" || keyword == "nodes") {
+            std::string raw;
+            if (!(is >> raw)) {
+                send("info string missing value for " + keyword);
+                return;
             }
-            if (token == "wtime") {
-                limits.wtime = value;
-            } else if (token == "btime") {
-                limits.btime = value;
-            } else if (token == "winc") {
-                limits.winc = value;
-            } else if (token == "binc") {
-                limits.binc = value;
-            } else if (token == "movetime") {
+            long long value = 0;
+            if (!parse_int64_strict(raw, value)) {
+                send("info string invalid value for " + keyword + ": " + raw);
+                return;
+            }
+            if (keyword == "wtime" || keyword == "btime" || keyword == "winc" ||
+                keyword == "binc") {
+                if (value < 0) {
+                    send("info string invalid value for " + keyword + ": " + raw);
+                    return;
+                }
+                if (keyword == "wtime") {
+                    limits.wtime = value;
+                } else if (keyword == "btime") {
+                    limits.btime = value;
+                } else if (keyword == "winc") {
+                    limits.winc = value;
+                } else {
+                    limits.binc = value;
+                }
+            } else if (keyword == "movetime") {
+                if (value < 0) {
+                    send("info string invalid value for " + keyword + ": " + raw);
+                    return;
+                }
                 limits.movetime = value;
-            } else if (token == "movestogo") {
-                limits.movestogo = static_cast<int>(value);
-            } else if (token == "depth") {
-                limits.depth = static_cast<int>(value);
-            } else if (token == "nodes") {
+            } else if (keyword == "movestogo" || keyword == "depth") {
+                if (value < 1 || value > std::numeric_limits<int>::max()) {
+                    send("info string invalid value for " + keyword + ": " + raw);
+                    return;
+                }
+                if (keyword == "movestogo") {
+                    limits.movestogo = static_cast<int>(value);
+                } else {
+                    limits.depth = static_cast<int>(value);
+                }
+            } else { // nodes
+                if (value < 1) {
+                    send("info string invalid value for " + keyword + ": " + raw);
+                    return;
+                }
                 limits.nodes = value;
             }
         } else {
-            // Неизвестный токен (searchmoves и будущие расширения) не должен
-            // обрывать разбор следующих лимитов.
+            // Неизвестный токен (будущие расширения) не должен обрывать
+            // разбор следующих лимитов.
             continue;
         }
     }
@@ -307,14 +380,23 @@ void UCI::cmd_go(std::istringstream& is) {
 }
 
 void UCI::cmd_perft(std::istringstream& is) {
-    stop_search(false);
-
     int depth = 1;
-    is >> depth;
-    if (depth < 1 || depth > 6) {
-        send("info string perft depth must be 1..6 (full perft — pike_tests --full)");
-        return;
+    std::string token;
+    if (is >> token) {
+        long long parsed = 0;
+        if (!parse_int64_strict(token, parsed) || parsed < 1 || parsed > 6) {
+            send("info string perft depth must be 1..6 (full perft — pike_tests --full)");
+            return;
+        }
+        depth = static_cast<int>(parsed);
+        std::string extra;
+        if (is >> extra) {
+            send("info string unexpected token after perft depth: " + extra);
+            return;
+        }
     }
+
+    stop_search(false);
 
     Position pos = pos_;
     const auto start = Clock::now();
@@ -366,32 +448,33 @@ void UCI::loop() {
             continue;
         }
 
-        if (token == "uci") {
+        const std::string command = lower_ascii(token);
+        if (command == "uci") {
             cmd_uci();
-        } else if (token == "isready") {
+        } else if (command == "isready") {
             send("readyok");
-        } else if (token == "position") {
+        } else if (command == "position") {
             cmd_position(is);
-        } else if (token == "go") {
+        } else if (command == "go") {
             stop_search(true);
             cmd_go(is);
-        } else if (token == "stop") {
+        } else if (command == "stop") {
             stop_search(true);
-        } else if (token == "quit") {
+        } else if (command == "quit") {
             stop_search(false);
             break;
-        } else if (token == "perft") {
+        } else if (command == "perft") {
             cmd_perft(is);
-        } else if (token == "bench") {
+        } else if (command == "bench") {
             cmd_bench();
-        } else if (token == "d") {
+        } else if (command == "d") {
             cmd_display();
-        } else if (token == "setoption") {
+        } else if (command == "setoption") {
             cmd_setoption(is);
-        } else if (token == "ucinewgame") {
+        } else if (command == "ucinewgame") {
             stop_search(false);
             tt_.clear();
-        } else if (token == "ponderhit") {
+        } else if (command == "ponderhit") {
             // Ponder не поддерживается.
         } else {
             send("info string unknown command: " + token);

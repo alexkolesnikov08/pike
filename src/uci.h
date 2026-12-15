@@ -47,7 +47,10 @@ class UCI {
     Position pos_;
     std::thread search_thread_;
     std::atomic<bool> stop_{false};
-    std::atomic<bool> suppress_bestmove_{false};
+    // Решение «печатать ли bestmove» и установка suppress в stop_search(false)
+    // сериализуются отдельным мьютексом; во время join он не удерживается.
+    bool suppress_bestmove_ = false;
+    std::mutex bestmove_mutex_;
     std::mutex output_mutex_;
     TranspositionTable tt_{32};
 };
