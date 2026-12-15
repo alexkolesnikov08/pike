@@ -106,10 +106,65 @@ def main() -> int:
         # ASan/Debug на CI медленно строит магические таблицы.
         name = engine.expect_prefix("id name ", 30.0)
         assert "Pike" in name, name
-        engine.expect_prefix("uciok", 30.0)
+        _, uci_seen = engine.wait_line(lambda s: s == "uciok", 30.0, "uciok")
+        assert any(
+            s == "option name Hash type spin default 32 min 1 max 512" for s in uci_seen
+        ), uci_seen
 
         engine.send("isready")
         engine.expect_prefix("readyok", 10.0)
+
+        # setoption Hash: валидное значение, затем строгий отказ на мусор.
+        engine.send("setoption name Hash value 8")
+        engine.send("isready")
+        engine.expect_prefix("readyok", 10.0)
+        for bad in ("0", "513", "64abc", "abc"):
+            engine.send(f"setoption name Hash value {bad}")
+            line, _ = engine.wait_line(
+                lambda s: "invalid Hash value" in s, 2.0, "invalid Hash value message"
+            )
+            assert line == "info string invalid Hash value", line
+        engine.send("ucinewgame")
+        engine.send("isready")
+        engine.expect_prefix("readyok", 10.0)
+
+        # setoption/ucinewgame во время go infinite не должны гоняться с TT:
+        # поток поиска обязан остановиться до изменения таблицы.
+        engine.send("position startpos")
+        engine.send("go infinite")
+        time.sleep(0.15)
+        engine.send("setoption name Hash value 4")
+        engine.send("isready")
+        engine.expect_prefix("readyok", 10.0)
+        engine.assert_no_extra_bestmove(0.05)
+        engine.send("position startpos")
+        engine.send("go depth 3")
+        line, _ = engine.wait_line(bestmove_predicate, 5.0, "bestmove after setoption during infinite")
+        assert MOVE_RE.match(line) and line != "bestmove 0000", line
+        engine.assert_no_extra_bestmove()
+
+        engine.send("position startpos")
+        engine.send("go infinite")
+        time.sleep(0.15)
+        engine.send("ucinewgame")
+        engine.send("isready")
+        engine.expect_prefix("readyok", 10.0)
+        engine.assert_no_extra_bestmove(0.05)
+        engine.send("position startpos")
+        engine.send("go movetime 50")
+        line, _ = engine.wait_line(bestmove_predicate, 5.0, "bestmove after ucinewgame during infinite")
+        assert MOVE_RE.match(line) and line != "bestmove 0000", line
+        engine.assert_no_extra_bestmove()
+
+        # go nodes: лимит узлов в info не превышен.
+        engine.send("position startpos")
+        engine.send("go nodes 100")
+        line, seen = engine.wait_line(bestmove_predicate, 5.0, "bestmove nodes 100")
+        nodes_values = [
+            int(m.group(1)) for s in seen for m in [re.search(r" nodes (\d+)", s)] if m
+        ]
+        assert nodes_values and max(nodes_values) <= 100, nodes_values
+        assert MOVE_RE.match(line), line
 
         engine.send("position startpos")
         engine.send("perft 3")
@@ -172,6 +227,48 @@ def main() -> int:
         engine.expect_prefix("info string ponder not supported", 2.0)
         engine.send("isready")
         engine.expect_prefix("readyok", 2.0)
+        engine.assert_no_extra_bestmove()
+
+        # Управление временем: часы, нулевой остаток, огромные часы (UBSan),
+        # огромный movetime, явный movetime не должен резаться 50%-гейтом soft.
+        engine.send("position startpos")
+        engine.send("go wtime 1000 btime 1000 winc 100 binc 100")
+        line, _ = engine.wait_line(bestmove_predicate, 5.0, "bestmove wtime/btime")
+        assert MOVE_RE.match(line) and line != "bestmove 0000", line
+        engine.assert_no_extra_bestmove()
+
+        engine.send("position startpos")
+        engine.send("go wtime 0 btime 0")
+        line, _ = engine.wait_line(bestmove_predicate, 3.0, "bestmove zero clock")
+        assert MOVE_RE.match(line) and line != "bestmove 0000", line
+        engine.assert_no_extra_bestmove()
+
+        engine.send("position startpos")
+        engine.send(
+            "go wtime 9223372036854775807 btime 9223372036854775807 "
+            "winc 9223372036854775807 binc 9223372036854775807"
+        )
+        time.sleep(0.05)
+        engine.send("stop")
+        line, _ = engine.wait_line(bestmove_predicate, 3.0, "bestmove after huge clock stop")
+        assert MOVE_RE.match(line) and line != "bestmove 0000", line
+        engine.assert_no_extra_bestmove()
+
+        engine.send("position startpos")
+        engine.send("go movetime 9223372036854775807")
+        time.sleep(0.05)
+        engine.send("stop")
+        line, _ = engine.wait_line(bestmove_predicate, 3.0, "bestmove after huge movetime stop")
+        assert MOVE_RE.match(line) and line != "bestmove 0000", line
+        engine.assert_no_extra_bestmove()
+
+        engine.send("position startpos")
+        started = time.perf_counter()
+        engine.send("go movetime 100")
+        line, _ = engine.wait_line(bestmove_predicate, 3.0, "bestmove movetime 100")
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        assert MOVE_RE.match(line) and line != "bestmove 0000", line
+        assert elapsed_ms >= 50.0, f"movetime 100 вернулся слишком рано: {elapsed_ms:.1f} ms"
         engine.assert_no_extra_bestmove()
 
         # FEN + ходы.

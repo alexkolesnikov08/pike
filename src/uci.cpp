@@ -5,10 +5,12 @@
 #include "uci.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <sstream>
+#include <string>
 #include <vector>
 
 namespace pike {
@@ -49,7 +51,41 @@ void UCI::send(std::string_view line) {
 void UCI::cmd_uci() {
     send("id name " + std::string(kEngineName));
     send("id author Pike");
+    send("option name Hash type spin default 32 min 1 max 512");
     send("uciok");
+}
+
+void UCI::cmd_setoption(std::istringstream& is) {
+    std::string token;
+    if (!(is >> token) || token != "name") {
+        return;
+    }
+    std::string name;
+    std::string value;
+    std::string part;
+    while (is >> part) {
+        if (part == "value") {
+            is >> value;
+            break;
+        }
+        if (!name.empty()) {
+            name += ' ';
+        }
+        name += part;
+    }
+    if (name != "Hash") {
+        return;
+    }
+    int mb = 0;
+    const auto result = std::from_chars(value.data(), value.data() + value.size(), mb);
+    if (value.empty() || result.ec != std::errc{} || result.ptr != value.data() + value.size() ||
+        mb < 1 || mb > 512) {
+        send("info string invalid Hash value");
+        return;
+    }
+    // resize/clear нельзя делать, пока фоновый поиск читает TT.
+    stop_search(false);
+    tt_.resize(static_cast<std::size_t>(mb));
 }
 
 void UCI::cmd_display() {
@@ -138,28 +174,40 @@ void UCI::start_search(const Limits& limits) {
         search_limits.movetime = limits.movetime;
         search_limits.infinite = limits.infinite;
 
-        // P2: грубый бюджет до полноценного time management. Оставляем
-        // запас на задержку GUI и не тратим больше половины остатка.
+        // P3 time management: soft проверяется между итерациями, hard —
+        // в поиске каждые 1024 узла. База: usable/20 + inc/2,
+        // hard <= min(3*soft, 0.81*usable); оставляем Move Overhead.
         if (!search_limits.infinite && search_limits.movetime < 0 && search_limits.depth <= 0 &&
             search_limits.nodes <= 0) {
             const Color us = snapshot.side_to_move();
-            const long long remaining = us == WHITE ? limits.wtime : limits.btime;
-            const long long increment = us == WHITE ? limits.winc : limits.binc;
-            if (remaining >= 0) {
-                constexpr long long kOverhead = 25;
-                const int moves_to_go = limits.movestogo > 0 ? limits.movestogo : 20;
-                const long long usable = std::max(0LL, remaining - kOverhead);
-                long long budget = usable / moves_to_go + increment * 3 / 4;
-                const long long cap = std::min(500LL, std::max(1LL, usable / 2));
-                budget = std::clamp(budget, 0LL, cap);
-                if (usable <= 2) {
-                    budget = 0;
+            constexpr long long kMaxClock = 24LL * 60 * 60 * 1000; // сатурация 24 ч
+            const long long raw_remaining = us == WHITE ? limits.wtime : limits.btime;
+            const long long raw_increment = us == WHITE ? limits.winc : limits.binc;
+            if (raw_remaining >= 0) {
+                constexpr long long kMoveOverhead = 30;
+                constexpr long long kMinThink = 20;
+                const long long remaining = std::min(raw_remaining, kMaxClock);
+                const long long increment = std::clamp(raw_increment, 0LL, kMaxClock);
+                const long long usable = std::max(0LL, remaining - kMoveOverhead);
+                const int div = limits.movestogo > 0 ? std::max(1, limits.movestogo) : 20;
+                const long long base = std::min(usable / div + increment / 2, kMaxClock);
+                long long soft = base;
+                long long hard = std::min(3 * base, (81 * usable) / 100);
+                if (hard < soft) {
+                    soft = hard;
                 }
-                search_limits.movetime = budget;
+                if (usable <= 2) {
+                    soft = 0;
+                    hard = 0;
+                } else if (soft > 0 && soft < kMinThink) {
+                    soft = std::min(hard, kMinThink);
+                }
+                search_limits.soft_time = std::max(0LL, soft);
+                search_limits.hard_time = std::max(0LL, hard);
             }
         }
-        if (!search_limits.infinite && search_limits.movetime < 0 && search_limits.depth <= 0 &&
-            search_limits.nodes <= 0) {
+        if (!search_limits.infinite && search_limits.movetime < 0 && search_limits.soft_time < 0 &&
+            search_limits.hard_time < 0 && search_limits.depth <= 0 && search_limits.nodes <= 0) {
             search_limits.depth = 6;
         }
 
@@ -184,7 +232,7 @@ void UCI::start_search(const Limits& limits) {
             send(out.str());
         };
 
-        const SearchResult result = search(snapshot, search_limits, stop_, on_info);
+        const SearchResult result = search(snapshot, search_limits, stop_, tt_, on_info);
 
         // UCI: в режиме infinite bestmove уходит только после stop.
         if (limits.infinite) {
@@ -339,9 +387,10 @@ void UCI::loop() {
         } else if (token == "d") {
             cmd_display();
         } else if (token == "setoption") {
-            // Опций пока нет; команду принимаем молча.
+            cmd_setoption(is);
         } else if (token == "ucinewgame") {
-            // Состояния поиска пока нет.
+            stop_search(false);
+            tt_.clear();
         } else if (token == "ponderhit") {
             // Ponder не поддерживается.
         } else {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "position.h"
+#include "tt.h"
 
 #include <atomic>
 #include <cstdint>
@@ -10,9 +11,11 @@
 namespace pike {
 
 struct SearchLimits {
-    int depth = 0;           // 0 — выбрать по времени/по умолчанию
-    long long movetime = -1; // мс, -1 — без ограничения
-    long long nodes = 0;     // 0 — без ограничения
+    int depth = 0;            // 0 — выбрать по времени/по умолчанию
+    long long movetime = -1;  // мс, -1 — без ограничения; жёсткий дедлайн без soft-гейта
+    long long soft_time = -1; // оптимум TM, мс; проверяется между итерациями
+    long long hard_time = -1; // жёсткий предел TM, мс; проверяется в поиске
+    long long nodes = 0;      // 0 — без ограничения
     bool infinite = false;
 };
 
@@ -35,6 +38,6 @@ using SearchInfoCallback = std::function<void(const SearchInfo&)>;
 
 // Поиск работает с копией позиции. stop читается из другого потока.
 SearchResult search(Position pos, const SearchLimits& limits, const std::atomic<bool>& stop,
-                    const SearchInfoCallback& on_info = {});
+                    TranspositionTable& tt, const SearchInfoCallback& on_info = {});
 
 } // namespace pike

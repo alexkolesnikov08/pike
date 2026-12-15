@@ -1,6 +1,7 @@
 #pragma once
 
 #include "position.h"
+#include "tt.h"
 
 #include <atomic>
 #include <mutex>
@@ -36,6 +37,7 @@ class UCI {
     void cmd_perft(std::istringstream& is);
     void cmd_bench();
     void cmd_display();
+    void cmd_setoption(std::istringstream& is);
 
     void start_search(const Limits& limits);
     // emit_bestmove=false используют quit/EOF и синхронные команды: GUI уже не
@@ -47,6 +49,7 @@ class UCI {
     std::atomic<bool> stop_{false};
     std::atomic<bool> suppress_bestmove_{false};
     std::mutex output_mutex_;
+    TranspositionTable tt_{32};
 };
 
 } // namespace pike
