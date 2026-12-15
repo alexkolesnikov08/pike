@@ -19,6 +19,10 @@ class Position {
 
     void make_move(Move m);
     void unmake_move(Move m);
+    // Нулевой ход для поиска (null move): меняет сторону, снимает en passant
+    // и увеличивает счётчик 50 ходов как тихий полуход, не меняя фигуры.
+    void make_null();
+    void unmake_null();
     bool is_pseudo_legal(Move m) const;
     bool is_legal(Move m);
 
@@ -29,8 +33,17 @@ class Position {
     Color side_to_move() const { return side_; }
     Key key() const { return key_; }
     Key compute_key() const;
+
+    struct HistoryState {
+        Key key = 0;
+        int castling = 0;
+        int rule50 = 0;
+    };
+
     // Ключи всех позиций партии, включая текущую.
     std::vector<Key> key_history() const;
+    // История позиций с castling/rule50 — для контекста повторений в поиске.
+    std::vector<HistoryState> history_states() const;
 
     Piece piece_on(Square s) const { return is_ok(s) ? board_[s] : NO_PIECE; }
     Bitboard pieces(PieceType pt) const { return by_type_[pt]; }

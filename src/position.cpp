@@ -341,6 +341,16 @@ std::string Position::fen() const {
     return out;
 }
 
+std::vector<Position::HistoryState> Position::history_states() const {
+    std::vector<HistoryState> states;
+    states.reserve(states_.size() + 1);
+    for (const StateInfo& state : states_) {
+        states.push_back({state.key, state.castling, state.rule50});
+    }
+    states.push_back({key_, castling_, rule50_});
+    return states;
+}
+
 std::vector<Key> Position::key_history() const {
     std::vector<Key> keys;
     keys.reserve(states_.size() + 1);
@@ -560,6 +570,48 @@ void Position::unmake_move(Move m) {
         put_piece(state.captured, capture_sq);
     }
 
+    castling_ = state.castling;
+    ep_ = state.ep;
+    rule50_ = state.rule50;
+    fullmove_ = state.fullmove;
+    key_ = state.key;
+
+#ifdef PIKE_VERIFY
+    assert(key_ == compute_key());
+#endif
+}
+
+void Position::make_null() {
+    StateInfo state;
+    state.key = key_;
+    state.castling = castling_;
+    state.ep = ep_;
+    state.rule50 = rule50_;
+    state.fullmove = fullmove_;
+    state.captured = NO_PIECE;
+    states_.push_back(state);
+
+    if (ep_ != NO_SQUARE && ep_is_capturable()) {
+        key_ ^= Zobrist::en_passant[file_of(ep_)];
+    }
+    ep_ = NO_SQUARE;
+    side_ = ~side_;
+    key_ ^= Zobrist::side;
+    ++rule50_; // null move — тихий полуход, приближает 50-ходовую ничью
+    if (side_ == WHITE) {
+        ++fullmove_; // полноценный номер хода вырос после хода чёрных
+    }
+
+#ifdef PIKE_VERIFY
+    assert(key_ == compute_key());
+#endif
+}
+
+void Position::unmake_null() {
+    assert(!states_.empty());
+    const StateInfo state = states_.back();
+    states_.pop_back();
+    side_ = ~side_;
     castling_ = state.castling;
     ep_ = state.ep;
     rule50_ = state.rule50;

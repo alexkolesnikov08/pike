@@ -22,6 +22,7 @@ add_library(pike_core STATIC
     src/perft.cpp
     src/eval.cpp
     src/search.cpp
+    src/tt.cpp
 )
 target_include_directories(pike_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
