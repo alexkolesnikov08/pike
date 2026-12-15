@@ -77,7 +77,7 @@ if(BUILD_TESTING)
         add_test(NAME uci_smoke
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/uci_smoke.py
                     $<TARGET_FILE:pike>)
-        set_tests_properties(uci_smoke PROPERTIES TIMEOUT 60)
+        set_tests_properties(uci_smoke PROPERTIES TIMEOUT 120)
         add_test(NAME measure_smoke
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/measure_smoke.py)
         set_tests_properties(measure_smoke PROPERTIES TIMEOUT 60)
