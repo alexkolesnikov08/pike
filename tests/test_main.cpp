@@ -500,7 +500,8 @@ void test_search() {
         SearchLimits stale_leaf_limits;
         stale_leaf_limits.depth = 1;
         std::atomic<bool> stale_leaf_stop{false};
-        const SearchResult stale_leaf = search(pos, stale_leaf_limits, stale_leaf_stop, tt_stale_leaf);
+        const SearchResult stale_leaf =
+            search(pos, stale_leaf_limits, stale_leaf_stop, tt_stale_leaf);
         CHECK(stale_leaf.best == pos.move_from_uci("e4c6"));
         CHECK(stale_leaf.score == 0);
     }
@@ -510,7 +511,8 @@ void test_search() {
         SearchLimits stale_root_limits;
         stale_root_limits.depth = 1;
         std::atomic<bool> stale_root_stop{false};
-        const SearchResult stale_root = search(pos, stale_root_limits, stale_root_stop, tt_stale_root);
+        const SearchResult stale_root =
+            search(pos, stale_root_limits, stale_root_stop, tt_stale_root);
         CHECK(stale_root.best == MOVE_NONE);
         CHECK(stale_root.score == 0);
     }

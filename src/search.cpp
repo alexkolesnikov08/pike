@@ -107,12 +107,11 @@ class Searcher {
         const int max_depth =
             limits_.infinite
                 ? 64
-                : (limits_.depth > 0
-                       ? limits_.depth
-                       : (limits_.movetime >= 0 || limits_.soft_time >= 0 ||
-                                  limits_.hard_time >= 0 || limits_.nodes > 0
-                              ? 64
-                              : 6));
+                : (limits_.depth > 0 ? limits_.depth
+                                     : (limits_.movetime >= 0 || limits_.soft_time >= 0 ||
+                                                limits_.hard_time >= 0 || limits_.nodes > 0
+                                            ? 64
+                                            : 6));
         const Move fallback = first_legal_move();
         SearchResult result;
         result.best = fallback;
