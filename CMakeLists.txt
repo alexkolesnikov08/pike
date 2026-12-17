@@ -71,15 +71,18 @@ if(BUILD_TESTING)
     add_test(NAME perft_quick COMMAND pike_tests --quick)
     add_test(NAME perft_full COMMAND pike_tests --full)
     set_tests_properties(perft_full PROPERTIES LABELS slow TIMEOUT 900)
+    set_tests_properties(unit perft_quick PROPERTIES TIMEOUT 120)
 
-    find_package(Python3 COMPONENTS Interpreter)
-    if(Python3_Interpreter_FOUND)
-        add_test(NAME uci_smoke
-            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/uci_smoke.py
-                    $<TARGET_FILE:pike>)
-        set_tests_properties(uci_smoke PROPERTIES TIMEOUT 120)
-        add_test(NAME measure_smoke
-            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/measure_smoke.py)
-        set_tests_properties(measure_smoke PROPERTIES TIMEOUT 60)
-    endif()
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    add_test(NAME uci_smoke
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/uci_smoke.py
+                $<TARGET_FILE:pike>)
+    set_tests_properties(uci_smoke PROPERTIES TIMEOUT 300)
+    add_test(NAME measure_smoke
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/measure_smoke.py)
+    # Внешний таймаут обязан превышать внутренний timeout=180 в
+    # tools/validate_bench.py: иначе CTest убьёт тест раньше, чем сработает
+    # обработчик TimeoutExpired (нет validation.md/return 2), и не останется
+    # запаса на остальные сценарии после smoke. 300 = 180 внутренний + 120 запас.
+    set_tests_properties(measure_smoke PROPERTIES TIMEOUT 300)
 endif()
