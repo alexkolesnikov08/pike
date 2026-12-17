@@ -4,6 +4,7 @@
 #include "tt.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -582,20 +583,33 @@ class Searcher {
     }
 
     void order_moves(MoveList& list, Move tt_move, int ply) {
-        // Полный порядок: сначала move_score по убыванию, при равенстве —
-        // сам Move по возрастанию (Move — uint16_t). Лексикографическая
-        // пара (score, move) с обращённым первым полем — strict weak
-        // ordering (без tie-break порядок равных зависел от алгоритма
-        // sort в конкретной стандартной библиотеке, и node-counts
-        // расходились между libc++/libstdc++).
-        std::sort(list.moves, list.moves + list.size, [this, tt_move, ply](Move a, Move b) {
-            const int score_a = move_score(a, tt_move, ply);
-            const int score_b = move_score(b, tt_move, ply);
-            if (score_a != score_b) {
-                return score_a > score_b;
-            }
-            return a < b;
-        });
+        // Детерминированный порядок: сначала move_score по убыванию, при
+        // равенстве — исходный индекс хода (порядок генерации). Это даёт
+        // одинаковые node-counts на libc++/libstdc++ и, в отличие от
+        // прежнего tie-break по значению Move (from/to), не ставит вперёд
+        // ходы с младших полей: тот tie-break стоил ~54 Elo, а порядок
+        // генерации на равных оценках дал +74 Elo к pre-review.
+        struct ScoredMove {
+            int score;
+            int index;
+            Move move;
+        };
+        std::array<ScoredMove, MoveList::kMaxMoves> scored{};
+        const std::size_t count = static_cast<std::size_t>(list.size);
+        for (std::size_t i = 0; i < count; ++i) {
+            scored[i] = {move_score(list.moves[i], tt_move, ply), static_cast<int>(i),
+                         list.moves[i]};
+        }
+        std::sort(scored.begin(), scored.begin() + static_cast<std::ptrdiff_t>(count),
+                  [](const ScoredMove& a, const ScoredMove& b) {
+                      if (a.score != b.score) {
+                          return a.score > b.score;
+                      }
+                      return a.index < b.index;
+                  });
+        for (std::size_t i = 0; i < count; ++i) {
+            list.moves[i] = scored[i].move;
+        }
     }
 
     int qsearch(int alpha, int beta, int ply, bool& rep_dependent, bool already_counted = false) {

@@ -628,14 +628,12 @@ void test_soft_gate() {
         CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
     }
 
-    // Сброс unstable_last_ после fail-low ветки (дополнение к тесту выше на
-    // глубине 7): та же позиция, что в fail-low тесте, но max_depth=9.
-    // Глубина 6 — fail-low (unstable), глубина 7 — снова fail-low
-    // (score 50 при окне 76±25), глубина 8 — внутри окна (score 43 при
-    // 50±25) и с тем же лучшим ходом b4f4: стабильна. elapsed=250 > soft/2
-    // выставлен на глубине 6 и дальше не меняется, поэтому корректный код
-    // останавливается гейтом перед глубиной 9 (depth==8), а мутант-защёлка
-    // `unstable_last_ |= ...` доходит до глубины 9.
+    // Сброс unstable_last_ после fail-low ветки (глубина 9, soft 400):
+    // на текущем порядке ходов глубина 6 — fail-low (score 42 при окне
+    // 102±25), глубина 7 — внутри окна (score 50 при 42±25) и стабильна.
+    // elapsed=250 > soft/2 выставлен на глубине 6, поэтому корректный код
+    // останавливается гейтом перед глубиной 8 (depth==7), а мутант-защёлка
+    // `unstable_last_ |= ...` дошёл бы до глубины 9.
     {
         Position pos;
         CHECK(pos.set("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"));
@@ -657,8 +655,8 @@ void test_soft_gate() {
             },
             [&] { return fake_ms; });
         CHECK(res.aspiration_fail_low >= 1);
-        CHECK(res.depth == 8);
-        CHECK(info_count == 8);
+        CHECK(res.depth == 7);
+        CHECK(info_count == 7);
     }
 
     // Fake-clock hard-дедлайн в check_limits(): soft большой (гейт между
@@ -2045,14 +2043,9 @@ void test_search() {
     // do_null() соперник остаётся без легальных ходов и не под шахом.
     // Дочерний negamax возвращал 0 с rep_dependent=false, и старый код
     // принимал это за NMP-cutoff. После фикса null-поиск там не
-    // применяется и идут реальные ходы: nodes отличается от старого
-    // кода (41467 против корректных 45510 при TT 1 МБ, проверено
-    // дифференциальной копией без гарда opponent_has_move; score/best
-    // у мутанта те же — дискриминирует именно точный nodes).
-    // Позиция — вариант исходной из 14-го цикла (3B3k/1q3Q2/... d5):
-    // после детерминизации порядка равных ходов на исходной позиции
-    // мутант на глубине 5 больше не отличается, а здесь отличается
-    // уже на глубине 6.
+    // применяется и идут реальные ходы: на текущем порядке ходов
+    // корректный результат — score 0, best b7b1, nodes 36118 (TT 1 МБ);
+    // мутант без гарда opponent_has_move даёт другие nodes.
     {
         Position nmp_stale;
         CHECK(nmp_stale.set("2B4k/1q6/4Q1K1/8/8/8/8/8 b - - 0 1"));
@@ -2065,16 +2058,15 @@ void test_search() {
         CHECK(nmp_stale_res.depth == 6);
         CHECK(nmp_stale_res.best == nmp_stale.move_from_uci("b7b1"));
         CHECK(nmp_stale_res.score == 0);
-        CHECK(nmp_stale_res.nodes == 45510);
+        CHECK(nmp_stale_res.nodes == 36118);
     }
 
     // Регрессия запрета второго null подряд: на этой позиции на глубине 8
     // узел сразу после null-хода дважды удовлетворяет условиям NMP
     // (depth>=3, не шах, static eval >= beta, непешечный материал), но
     // allow_null=false. Диагностический счётчик blocked_double_nulls > 0;
-    // при мутанте allow_null=false -> true в рекурсивном вызове после
-    // do_null счётчик равен 0 (и nodes уходят: 39160 против 39157,
-    // score тот же; проверено дифференциальной копией).
+    // при мутанте allow_null=false -> true счётчик равен 0, а score/nodes
+    // уходят (на текущем порядке ходов корректно: score 6, nodes 53393).
     {
         Position dn_pos;
         CHECK(dn_pos.set("2k3r1/pp3ppp/8/8/8/8/PP3PPP/2K3R1 w - - 0 1"));
@@ -2084,8 +2076,8 @@ void test_search() {
         std::atomic<bool> dn_stop{false};
         const SearchResult dn_res = search(dn_pos, dn_limits, dn_stop, tt_dn);
         CHECK(dn_res.depth == 8);
-        CHECK(dn_res.score == 7);
-        CHECK(dn_res.nodes == 39157);
+        CHECK(dn_res.score == 6);
+        CHECK(dn_res.nodes == 53393);
         CHECK(dn_res.blocked_double_nulls >= 1);
     }
 
@@ -2256,8 +2248,9 @@ void test_search() {
     // значения проверены на дифференциальных копиях с мутантами).
     {
         // C3: NMP-гард has_non_pawn_material. Позиция — только пешки и
-        // короли (гарда нет, NMP запрещён корректно). Мутант без гарда:
-        // score=-1/best=e1e2/nodes=4253 против корректных 0/a2a4/10016.
+        // короли (гарда нет, NMP запрещён корректно). На текущем порядке
+        // ходов корректно: score=-4/best=e1e2/nodes=6747; мутант без гарда
+        // даёт другие score/nodes.
         Position pawn_pos;
         CHECK(pawn_pos.set("4k3/pppp4/8/8/8/8/PPPP4/4K3 w - - 0 1"));
         TranspositionTable tt_pawn_nmp(1);
@@ -2266,16 +2259,16 @@ void test_search() {
         std::atomic<bool> pawn_stop{false};
         const SearchResult pawn_res = search(pawn_pos, pawn_limits, pawn_stop, tt_pawn_nmp);
         CHECK(pawn_res.depth == 7);
-        CHECK(pawn_res.score == 0);
-        CHECK(pawn_res.best == pawn_pos.move_from_uci("a2a4"));
-        CHECK(pawn_res.nodes == 10016);
+        CHECK(pawn_res.score == -4);
+        CHECK(pawn_res.best == pawn_pos.move_from_uci("e1e2"));
+        CHECK(pawn_res.nodes == 6747);
         CHECK(pawn_res.best != MOVE_NONE && pawn_pos.is_legal(pawn_res.best));
     }
     {
         // C2+C4: одна позиция ловит оба гарда (rule50 92 base, после четырёх
-        // тихих полуходов 96). Мутант futility-гарда rule50<100:
-        // best=e2e1/nodes=21066. Мутант NMP-гарда rule50<90:
-        // score=660/best=c1c7/nodes=18476. Корректно: 0/c1c6/15902.
+        // тихих полуходов 96). На текущем порядке ходов корректно:
+        // 0/c1c6/15453; мутант futility-гарда rule50<100 и мутант
+        // NMP-гарда rule50<90 дают другие score/best/nodes.
         // Ходы играются на живой позиции, чтобы история повторений
         // совпала с фаззинговой (поиск читает history_states).
         Position fifty_pos;
@@ -2294,15 +2287,15 @@ void test_search() {
         CHECK(fifty_res.depth == 6);
         CHECK(fifty_res.score == 0);
         CHECK(fifty_res.best == fifty_pos.move_from_uci("c1c6"));
-        CHECK(fifty_res.nodes == 15902);
+        CHECK(fifty_res.nodes == 15453);
         CHECK(fifty_res.best != MOVE_NONE && fifty_pos.is_legal(fifty_res.best));
     }
     {
         // C1: futility-гард повторения (rep_it->second >= 2). История с
         // обратимыми циклами ладья/король: позиция в истории встречается
         // дважды+, и тихий futility-ход на глубине 1 в неё проверяем.
-        // Мутант без гарда: nodes=2795 против корректных 2983 (score/best
-        // совпадают — дискриминирует именно точный nodes).
+        // На текущем порядке ходов: score=480, best=g1h1, nodes=2216;
+        // мутант без гарда даёт другие nodes.
         Position rep_pos;
         CHECK(rep_pos.set("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"));
         for (const char* uci : {"b4b1", "c7c5", "b1g1", "h5h7", "g1c1", "h7h8", "c1g1", "h8h7",
@@ -2319,7 +2312,7 @@ void test_search() {
         CHECK(rep_res.depth == 6);
         CHECK(rep_res.score == 480);
         CHECK(rep_res.best == rep_pos.move_from_uci("g1h1"));
-        CHECK(rep_res.nodes == 2983);
+        CHECK(rep_res.nodes == 2216);
         CHECK(rep_res.best != MOVE_NONE && rep_pos.is_legal(rep_res.best));
     }
 
@@ -2352,10 +2345,9 @@ void test_search() {
     }
 
     // Дискриминирующая регрессия aspiration: на этой позиции поиск с окном
-    // ±25 на глубине >= 5 даёт score=76/nodes=5960/fail-low>=1, а при
-    // полностью отключённом use_aspiration — score=76 (тот же!)/nodes=4757/
-    // fail-low=0 (проверено дифференциальной копией). Мутанта ловят точный
-    // nodes и диагностический счётчик, score здесь не дискриминирует.
+    // ±25 на глубине >= 5 на текущем порядке ходов даёт
+    // score=42/nodes=7672/fail-low>=1/fail-high=0; при отключённом
+    // aspiration мутант оставляет fail_low=0 и другие nodes/score.
     // Стартовая позиция из блока выше такого различия не даёт.
     {
         Position asp2_pos;
@@ -2366,21 +2358,17 @@ void test_search() {
         std::atomic<bool> asp2_stop{false};
         const SearchResult asp2_res = search(asp2_pos, asp2_limits, asp2_stop, tt_asp2);
         CHECK(asp2_res.depth == 6);
-        CHECK(asp2_res.score == 76);
-        CHECK(asp2_res.nodes == 5960);
+        CHECK(asp2_res.score == 42);
+        CHECK(asp2_res.nodes == 7672);
         CHECK(asp2_res.aspiration_fail_low >= 1);
         CHECK(asp2_res.aspiration_fail_high == 0);
     }
 
     // Дискриминирующая регрессия aspiration fail-high: на этой позиции
-    // на глубине 6 первый поиск в окне 351±25 (prev_score глубины 5)
-    // выходит за score >= search_beta, нужен re-search, после которого
-    // score=363. Мутант, оставляющий только fail-low ветку, принимает
-    // границу окна: score=376/best=c2c3/nodes=18536/fail-high=0
-    // (проверено дифференциальной копией). Раньше эта позиция ловила
-    // мутанта уже на глубине 5, но после детерминизации порядка равных
-    // ходов на глубине 5 fail-high не возникает (score=351 в окне) —
-    // поэтому здесь глубина 6.
+    // на глубине 6 поиск выходит за search_beta и после re-search получает
+    // score=358/best=c2c3/nodes=18842 (fail-high>=1, fail-low=0). Мутант,
+    // оставляющий только fail-low ветку, даёт fail_high=0 и другие
+    // score/nodes/best.
     {
         Position asp_fh_pos;
         CHECK(asp_fh_pos.set("r1b1k2r/ppppqppp/2n5/4p3/2B1P3/5Q2/PPPP1PPP/RNB1K2R w KQkq - 4 7"));
@@ -2390,11 +2378,11 @@ void test_search() {
         std::atomic<bool> asp_fh_stop{false};
         const SearchResult asp_fh_res = search(asp_fh_pos, asp_fh_limits, asp_fh_stop, tt_asp_fh);
         CHECK(asp_fh_res.depth == 6);
-        CHECK(asp_fh_res.score == 363);
-        CHECK(asp_fh_res.nodes == 26914);
+        CHECK(asp_fh_res.score == 358);
+        CHECK(asp_fh_res.nodes == 18842);
         CHECK(asp_fh_res.aspiration_fail_high >= 1);
         CHECK(asp_fh_res.aspiration_fail_low == 0);
-        CHECK(asp_fh_res.best == asp_fh_pos.move_from_uci("b1c3"));
+        CHECK(asp_fh_res.best == asp_fh_pos.move_from_uci("c2c3"));
         CHECK(asp_fh_res.best != MOVE_NONE && asp_fh_pos.is_legal(asp_fh_res.best));
     }
 }
