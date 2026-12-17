@@ -91,9 +91,10 @@
 
 ## P3 — время
 
-- [CPW Time Management](https://www.chessprogramming.org/Time_Management) — `base/20 + inc/2`, soft между итерациями, hard внутри.
-- [SF timeman.cpp](https://github.com/official-stockfish/Stockfish/blob/master/src/timeman.cpp) — optimum/maximum, `0.81*rem-overhead`.
-- Формула старта: `soft0 = usable/div + inc/2`, `hard = min(3*soft0, 0.81*rem-ov)`. Soft только между итерациями, hard каждые 1024 узла. Новую итерацию не начинать при `elapsed > 50% soft`.
+- [CPW Time Management](https://www.chessprogramming.org/Time_Management) — ориентир: soft между итерациями, hard внутри поиска.
+- [SF timeman.cpp](https://github.com/official-stockfish/Stockfish/blob/master/src/timeman.cpp) — ориентир optimum/maximum (формулу Pike не повторяет).
+- Фактическая формула Pike — `compute_time_budget` в `src/search.cpp`, подробно CONCEPT §6: часы насыщаются на 24 ч (`remaining = min(raw_remaining, 24 ч)`, `increment = clamp(raw_increment, 0, 24 ч)`); `usable = max(0, remaining − 30 мс)`; `div = movestogo > 0 ? movestogo : 20`; `base = min(usable/div + increment/2, 24 ч)`; `hard_cap = floor(0.81 * usable)`; `hard = min(max(3*base, 20 мс), hard_cap)`; `soft = base`, если `hard < soft` → `soft = hard`; при `usable <= 2 мс` → `soft = hard = 0`, иначе если `soft < 20 мс` → `soft = min(hard, 20 мс)`.
+- Проверка: soft только между итерациями, hard каждые 1024 узла. Новую итерацию не начинать при `elapsed > 50% soft` — кроме нестабильной прошлой итерации (`unstable_last_`: fail-low на корне/смена лучшего хода), когда следующая стартует и при `elapsed > soft/2`, вплоть до hard (CONCEPT §6).
 - Panic: резать soft, fail-low доводить до hard. Pressure: держать напряжение.
 - Мерить: парные без `-recover`, `timeleft/latency`, цель 0 на ~3000 блиц-партиях без инкремента. Overhead ≥ p99 latency. Minimum 20 мс.
 
