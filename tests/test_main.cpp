@@ -7,12 +7,16 @@
 #include "tt.h"
 #include "zobrist.h"
 
+#include <algorithm>
 #include <chrono>
+#include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <thread>
 
 using namespace pike;
 
@@ -155,6 +159,11 @@ void test_fen() {
         "r3k2r/8/8/8/8/8/8/R3K2R w KQK - 0 1",
         "r3k2r/8/8/8/8/8/8/R3K2R w qKq - 0 1",
         "r3k2r/8/8/8/8/8/8/R3K2R w KQkqK - 0 1",
+        // Соседние цифры пустых клеток не нормализуются в одну цифру.
+        "4k3/11111111/8/8/8/8/8/4K3 w - - 0 1",
+        "4k3/17/8/8/8/8/8/4K3 w - - 0 1",
+        "4k3/44/8/8/8/8/8/4K3 w - - 0 1",
+        "4k3/8/8/8/8/8/11K5 w - - 0 1",
         // Значения > INT_MAX отвергает from_chars (out_of_range).
         "4k3/8/8/8/8/8/8/4K3 w - - 2147483648 1",
         "4k3/8/8/8/8/8/8/4K3 w - - 0 2147483648",
@@ -167,6 +176,15 @@ void test_fen() {
         const std::string before = pos.fen();
         CHECK(!pos.set(f));
         CHECK(pos.fen() == before);
+    }
+
+    // Одиночные цифры пустых клеток между фигурами валидны.
+    {
+        Position pos;
+        CHECK(pos.set("4k3/1p6/8/3pP3/8/8/8/4K3 w - - 0 1"));
+        CHECK(pos.fen() == "4k3/1p6/8/3pP3/8/8/8/4K3 w - - 0 1");
+        CHECK(!pos.set("4k3/8/8/11111111/8/8/8/4K3 w - - 0 1"));
+        CHECK(pos.fen() == "4k3/1p6/8/3pP3/8/8/8/4K3 w - - 0 1");
     }
 
     // Канонические права рокировки (в т.ч. неполный набор и "-") работают.
@@ -307,7 +325,11 @@ void test_zobrist_and_undo() {
     CHECK(no_capture.key() == no_ep.key());
 
     CHECK(capture.set("rnbqkbnr/ppp1pppp/8/8/3pP3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1"));
-    CHECK(capture.key() != no_ep.key());
+    // Та же доска без поля EP: ключ обязан различаться именно из-за EP.
+    Position capture_no_ep;
+    CHECK(capture_no_ep.set("rnbqkbnr/ppp1pppp/8/8/3pP3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"));
+    CHECK(capture.ep_is_capturable());
+    CHECK(capture.key() != capture_no_ep.key());
 
     // Связанная пешка: взятие на проходе нелегально, ключ не должен зависеть
     // от поля EP.
@@ -329,6 +351,29 @@ void test_tt_and_null_move() {
     static_assert(sizeof(TTEntry) == 32);
     TranspositionTable tt(1);
     CHECK(tt.probe(12345) == nullptr);
+    // Пустая запись (key=0, depth=-1) не является попаданием для probe(0)
+    // ни после clear(), ни после resize().
+    CHECK(tt.probe(0) == nullptr);
+    tt.clear();
+    CHECK(tt.probe(0) == nullptr);
+    tt.resize(2);
+    CHECK(tt.probe(0) == nullptr);
+    tt.store(0, 0x777, 1, -7, TT_EXACT, MOVE_NONE, 3);
+    const TTEntry* zero_entry = tt.probe(0);
+    CHECK(zero_entry != nullptr);
+    if (zero_entry != nullptr) {
+        CHECK(zero_entry->key == 0);
+        CHECK(zero_entry->history == 0x777);
+        CHECK(zero_entry->depth == 1);
+        CHECK(zero_entry->score == -7);
+        CHECK(zero_entry->flag == TT_EXACT);
+        CHECK(zero_entry->best == MOVE_NONE);
+        CHECK(zero_entry->rule50 == 3);
+    }
+    tt.clear();
+    CHECK(tt.probe(0) == nullptr);
+    tt.resize(1);
+    CHECK(tt.probe(0) == nullptr);
     const Move e2e4 = make_move(make_square(FILE_E, RANK_2), make_square(FILE_E, RANK_4));
     tt.store(111, 0xABCDEF, 5, 42, TT_EXACT, e2e4, 12);
     const TTEntry* entry = tt.probe(111);
@@ -412,6 +457,535 @@ void test_tt_and_null_move() {
     CHECK(pos.rule50() == 77);
 }
 
+void test_soft_gate() {
+    // Truth table soft-гейта (24-й цикл): порог строго > soft/2, unstable
+    // отключает гейт, soft < 0 отключает гейт целиком.
+    CHECK(!should_stop_for_soft_budget(0, -1, false));
+    CHECK(!should_stop_for_soft_budget(1000000, -1, false));
+    CHECK(!should_stop_for_soft_budget(1000000, -1, true));
+    CHECK(!should_stop_for_soft_budget(1000000, -100, false));
+    // Стабильная итерация: граница soft/2 не срабатывает (строгое >)...
+    CHECK(!should_stop_for_soft_budget(499, 1000, false));
+    CHECK(!should_stop_for_soft_budget(500, 1000, false));
+    // ...а дальше срабатывает сразу после половины soft, не дожидаясь 100%:
+    // этот случай ловит мутант с порогом elapsed > soft_ms.
+    CHECK(should_stop_for_soft_budget(501, 1000, false));
+    CHECK(should_stop_for_soft_budget(600, 1000, false));
+    CHECK(should_stop_for_soft_budget(999, 1000, false));
+    // Нечётный soft: деление целочисленное, soft/2 = 500 при soft=1001.
+    CHECK(!should_stop_for_soft_budget(500, 1001, false));
+    CHECK(should_stop_for_soft_budget(501, 1001, false));
+    // Нестабильная прошлая итерация: гейт не срабатывает ни после 50% soft,
+    // ни после 100% — ловит мутант, игнорирующий unstable_last.
+    CHECK(!should_stop_for_soft_budget(600, 1000, true));
+    CHECK(!should_stop_for_soft_budget(1000000, 1000, true));
+    // soft=0: порог 0, срабатывает при любом elapsed > 0.
+    CHECK(!should_stop_for_soft_budget(0, 0, false));
+    CHECK(should_stop_for_soft_budget(1, 0, false));
+    CHECK(!should_stop_for_soft_budget(1, 0, true));
+
+    // Интеграционный тест: без вызова гейта в run() поиск дошёл бы до
+    // depth=8. soft=0 при hard=10000 мс: фейковые часы после глубины 1
+    // показывают elapsed=1 мс (> soft/2 = 0), поэтому гейт обязан
+    // прервать поиск на глубине 1. Время двигает только колбэк info —
+    // тест детерминирован и не зависит от скорости машины/планировщика.
+    {
+        Position pos;
+        CHECK(pos.set("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"));
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 8;
+        limits.soft_time = 0;
+        limits.hard_time = 10000;
+        std::atomic<bool> stop{false};
+        long long fake_ms = 0;
+        int info_count = 0;
+        int last_info_depth = 0;
+        const SearchResult res = search(
+            pos, limits, stop, tt,
+            [&](const SearchInfo& info) {
+                ++info_count;
+                last_info_depth = info.depth;
+                fake_ms = 1;
+            },
+            [&] { return fake_ms; });
+        CHECK(res.depth == 1);
+        CHECK(info_count == 1);
+        CHECK(last_info_depth == res.depth);
+        CHECK(res.best != MOVE_NONE);
+        CHECK(pos.is_legal(res.best));
+    }
+
+    // Решение о старте итерации (используется в run()): первая итерация
+    // стартует всегда, дальше — тот же soft-гейт с порогом 50% и unstable.
+    CHECK(should_start_next_iteration(1, 1000000, 0, false));
+    CHECK(should_start_next_iteration(0, 1000000, 0, false));
+    CHECK(should_start_next_iteration(2, 500, 1000, false));
+    CHECK(!should_start_next_iteration(2, 501, 1000, false));
+    CHECK(should_start_next_iteration(2, 501, 1000, true));
+    CHECK(should_start_next_iteration(7, 1000000, -1, false));
+
+    // Интеграция порога: колбэк info на глубине 1 выставляет фейковое
+    // время 250 мс при soft=400 мс — строго между 50% (200) и 100% (400).
+    // Корректный гейт останавливает поиск на глубине 1; мутант с порогом
+    // 100% (elapsed > soft) и мутант без гейта уходят в глубину >= 2.
+    // Фейковые часы детерминированы: никакого sleep и зависимости от
+    // планировщика (под нагрузкой реальный elapsed прежнего sleep-теста
+    // мог превысить 400 мс, и мутант порога 100% не ловился).
+    {
+        Position pos;
+        CHECK(pos.set("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"));
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 4;
+        limits.soft_time = 400;
+        limits.hard_time = 10000;
+        std::atomic<bool> stop{false};
+        long long fake_ms = 0;
+        int info_count = 0;
+        const SearchResult res = search(
+            pos, limits, stop, tt,
+            [&](const SearchInfo& info) {
+                ++info_count;
+                if (info.depth == 1) {
+                    fake_ms = 250;
+                }
+            },
+            [&] { return fake_ms; });
+        CHECK(res.depth == 1);
+        CHECK(info_count == 1);
+    }
+
+    // Интеграция unstable_last в проводке run(): на этой позиции
+    // aspiration fail-low возникает на глубине 6 (score глубины 5 равен
+    // 102, окно 102±25 на глубине 6 даёт fail-low и score 76), поэтому
+    // unstable_last_ после глубины 6 истинна. Фейковые часы до глубины 5
+    // стоят (elapsed=0 <= soft/2), колбэк на глубине 6 выставляет
+    // elapsed=250 при soft=400 (250 > 200 = soft/2, но прошлая итерация
+    // нестабильна) — корректный поиск обязан начать глубину 7. Мутант,
+    // передающий в гейт жёсткое false вместо unstable_last_,
+    // останавливается на глубине 6. Контроль: та же elapsed=250 на
+    // стабильной итерации выше останавливает поиск (stable-блок).
+    {
+        Position pos;
+        CHECK(pos.set("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"));
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 7;
+        limits.soft_time = 400;
+        limits.hard_time = 10000;
+        std::atomic<bool> stop{false};
+        long long fake_ms = 0;
+        int info_count = 0;
+        const SearchResult res = search(
+            pos, limits, stop, tt,
+            [&](const SearchInfo& info) {
+                ++info_count;
+                if (info.depth == 6) {
+                    fake_ms = 250;
+                }
+            },
+            [&] { return fake_ms; });
+        CHECK(res.aspiration_fail_low >= 1);
+        CHECK(res.depth == 7);
+        CHECK(info_count == 7);
+    }
+
+    // Bypass soft-гейта из-за смены лучшего хода (best_changed), а не из-за
+    // fail-low: на этой позиции лучший ход меняется d7e5 -> d6f4 между
+    // глубинами 1 и 2 (проверено; aspiration до глубины 5 не работает,
+    // root_fail_low на глубине 2 невозможен), а на глубине 3 он стабилен.
+    // Фейковые часы на глубине 2 выставляют elapsed=250 при soft=400
+    // (250 > 200 = soft/2): корректный код из-за unstable_last_ (best_changed)
+    // начинает глубину 3, а после стабильной глубины 3 unstable_last_
+    // сбрасывается — и гейт останавливает поиск на глубине 3. Мутант
+    // `unstable_last_ = root_fail_low` остановился бы на глубине 2, мутант-
+    // защёлка `unstable_last_ |= ...` ушёл бы до max_depth=6: оба варианта
+    // ловятся CHECK(res.depth == 3).
+    {
+        Position pos;
+        CHECK(pos.set("4rrk1/pp1n3p/3q2pQ/2pP4/2P1P3/P7/1P3PP1/3RR1K1 b - - 7 9"));
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 6;
+        limits.soft_time = 400;
+        limits.hard_time = 10000;
+        std::atomic<bool> stop{false};
+        long long fake_ms = 0;
+        int info_count = 0;
+        const SearchResult res = search(
+            pos, limits, stop, tt,
+            [&](const SearchInfo& info) {
+                ++info_count;
+                if (info.depth == 2) {
+                    fake_ms = 250;
+                }
+            },
+            [&] { return fake_ms; });
+        CHECK(res.aspiration_fail_low == 0);
+        CHECK(res.depth == 3);
+        CHECK(info_count == 3);
+        CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
+    }
+
+    // Сброс unstable_last_ после fail-low ветки (дополнение к тесту выше на
+    // глубине 7): та же позиция, что в fail-low тесте, но max_depth=9.
+    // Глубина 6 — fail-low (unstable), глубина 7 — снова fail-low
+    // (score 50 при окне 76±25), глубина 8 — внутри окна (score 43 при
+    // 50±25) и с тем же лучшим ходом b4f4: стабильна. elapsed=250 > soft/2
+    // выставлен на глубине 6 и дальше не меняется, поэтому корректный код
+    // останавливается гейтом перед глубиной 9 (depth==8), а мутант-защёлка
+    // `unstable_last_ |= ...` доходит до глубины 9.
+    {
+        Position pos;
+        CHECK(pos.set("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"));
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 9;
+        limits.soft_time = 400;
+        limits.hard_time = 10000;
+        std::atomic<bool> stop{false};
+        long long fake_ms = 0;
+        int info_count = 0;
+        const SearchResult res = search(
+            pos, limits, stop, tt,
+            [&](const SearchInfo& info) {
+                ++info_count;
+                if (info.depth == 6) {
+                    fake_ms = 250;
+                }
+            },
+            [&] { return fake_ms; });
+        CHECK(res.aspiration_fail_low >= 1);
+        CHECK(res.depth == 8);
+        CHECK(info_count == 8);
+    }
+
+    // Fake-clock hard-дедлайн в check_limits(): soft большой (гейт между
+    // итерациями не срабатывает: elapsed <= 100 << 10000/2), hard=100 мс.
+    // Граница: elapsed == hard_ms_ (100) обязана остановить поиск
+    // (сравнение >=), elapsed == 99 — ещё нет. Мутант, отключающий ветку
+    // fake elapsed в check_limits(), сравнивал бы с реальным wall-clock
+    // дедлайном start+100 мс и дошёл бы до глубины 6 (позиция дешёвая,
+    // реальное время поиска — миллисекунды).
+    {
+        Position pos;
+        CHECK(pos.set("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"));
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 6;
+        limits.soft_time = 10000;
+        limits.hard_time = 100;
+        std::atomic<bool> stop{false};
+        long long fake_ms = 0;
+        int info_count = 0;
+        const SearchResult res = search(
+            pos, limits, stop, tt,
+            [&](const SearchInfo& info) {
+                ++info_count;
+                if (info.depth == 1) {
+                    fake_ms = 100; // ровно hard_ms_: граница >=
+                }
+            },
+            [&] { return fake_ms; });
+        CHECK(res.depth == 1);
+        CHECK(info_count == 1);
+    }
+    {
+        Position pos;
+        CHECK(pos.set("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"));
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 6;
+        limits.soft_time = 10000;
+        limits.hard_time = 100;
+        std::atomic<bool> stop{false};
+        long long fake_ms = 0;
+        int info_count = 0;
+        const SearchResult res = search(
+            pos, limits, stop, tt,
+            [&](const SearchInfo& info) {
+                ++info_count;
+                if (info.depth == 1) {
+                    fake_ms = 99; // ещё ниже hard: поиск продолжается
+                } else if (info.depth == 2) {
+                    fake_ms = 100; // ровно hard: следующая итерация не стартует
+                }
+            },
+            [&] { return fake_ms; });
+        CHECK(res.depth == 2);
+        CHECK(info_count == 2);
+    }
+
+    // Bypass первой итерации в проводке run(): фейковые часы уже показывают
+    // elapsed=60 > soft/2=50 с самого начала поиска (soft=100, hard=10000 —
+    // hard не достигнут). Корректный код обязан выполнить глубину 1
+    // (should_start_next_iteration при depth<=1 всегда истинна), а гейт
+    // срабатывает только перед глубиной 2: depth==1, одна info. Мутант,
+    // применяющий soft-гейт напрямую без bypass глубины 1, остановился бы
+    // до первой итерации (depth==0, info_count==0).
+    {
+        Position pos;
+        CHECK(pos.set("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"));
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 3;
+        limits.soft_time = 100;
+        limits.hard_time = 10000;
+        std::atomic<bool> stop{false};
+        long long fake_ms = 60;
+        int info_count = 0;
+        const SearchResult res = search(
+            pos, limits, stop, tt, [&](const SearchInfo&) { ++info_count; },
+            [&] { return fake_ms; });
+        CHECK(res.depth == 1);
+        CHECK(info_count == 1);
+        CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
+    }
+}
+
+void test_lmr_reduction() {
+    // Эталон: старая double-формула с теми же клампами, что у Q16-helper
+    // (индексы логарифмов зажаты в [1, 256], редукция — в [0, depth-2]).
+    const auto reference = [](int depth, int legal) {
+        const int d = std::clamp(depth, 1, 256);
+        const int l = std::clamp(legal, 1, 256);
+        const int raw = 1 + static_cast<int>(std::log(static_cast<double>(d)) *
+                                             std::log(static_cast<double>(l)) / 2.0);
+        return std::min(raw, std::max(0, depth - 2));
+    };
+    // Полный диапазон: для depth 3..128 и legal 2..256 Q16-таблица обязана
+    // давать те же значения, что double-формула (проверено; 126*255 пар —
+    // микросекунды). Ловит смену таблицы/формулы/клампа внутри диапазона.
+    for (int depth = 3; depth <= 128; ++depth) {
+        for (int legal = 2; legal <= 256; ++legal) {
+            CHECK(lmr_reduction(depth, legal) == reference(depth, legal));
+        }
+    }
+    // Клампы вне диапазона: legal > 256 зажимается в таблицу. Мутант с
+    // незажатым std::log(legal) здесь отличается (при legal 512/1000
+    // double-формула без клампа на глубине 128 даёт 16/17 вместо 14).
+    for (const int legal : {257, 300, 512, 1000, 100000}) {
+        for (const int depth : {3, 10, 12, 34, 64, 128}) {
+            CHECK(lmr_reduction(depth, legal) == reference(depth, legal));
+            CHECK(lmr_reduction(depth, legal) == lmr_reduction(depth, 256));
+        }
+    }
+    CHECK(lmr_reduction(128, 512) == 14);
+    CHECK(lmr_reduction(128, 1000) == 14);
+    CHECK(lmr_reduction(10, 512) == 7);
+    // depth > 256 зажимается в таблицу: тот же результат, что на 256.
+    CHECK(lmr_reduction(300, 256) == lmr_reduction(256, 256));
+    CHECK(lmr_reduction(1000, 256) == 16);
+    CHECK(lmr_reduction(1000, 10) == 7);
+    // depth <= 2: редукция упирается в кап depth-2 == 0.
+    CHECK(lmr_reduction(2, 256) == 0);
+    CHECK(lmr_reduction(1, 256) == 0);
+    CHECK(lmr_reduction(0, 256) == 0);
+    // legal <= 1: ln(legal) == 0 по таблице, сырая редукция 1.
+    CHECK(lmr_reduction(10, 1) == 1);
+    CHECK(lmr_reduction(10, 0) == 1);
+    // Точные spot-значения.
+    CHECK(lmr_reduction(3, 2) == 1);
+    CHECK(lmr_reduction(3, 256) == 1);
+    CHECK(lmr_reduction(10, 20) == 4);
+    CHECK(lmr_reduction(64, 100) == 10);
+    CHECK(lmr_reduction(128, 256) == 14);
+    // Края int: depth-2 при depth == INT_MIN/INT_MIN+1 переполнял int (UB,
+    // UBSan на прямом вызове). depth < 3 — редукция 0 при любом legal;
+    // legal < 2 при depth >= 3 — прежние 1 (ln по таблице 0, сырая
+    // редукция 1); большие depth/legal зажимаются в таблицу (256).
+    for (const int legal : {INT_MIN, -1, 0, 1, 2, 256, INT_MAX}) {
+        CHECK(lmr_reduction(INT_MIN, legal) == 0);
+        CHECK(lmr_reduction(INT_MIN + 1, legal) == 0);
+        CHECK(lmr_reduction(-1, legal) == 0);
+        CHECK(lmr_reduction(0, legal) == 0);
+        CHECK(lmr_reduction(1, legal) == 0);
+        CHECK(lmr_reduction(2, legal) == 0);
+    }
+    CHECK(lmr_reduction(3, INT_MIN) == 1);
+    CHECK(lmr_reduction(3, -1) == 1);
+    CHECK(lmr_reduction(3, 0) == 1);
+    CHECK(lmr_reduction(3, 1) == 1);
+    CHECK(lmr_reduction(10, INT_MIN) == 1);
+    CHECK(lmr_reduction(10, INT_MAX) == lmr_reduction(10, 256));
+    CHECK(lmr_reduction(INT_MAX, 256) == lmr_reduction(256, 256));
+    CHECK(lmr_reduction(INT_MAX, 256) == 16);
+    CHECK(lmr_reduction(INT_MAX, INT_MAX) == 16);
+    CHECK(lmr_reduction(INT_MAX, INT_MIN) == 1);
+    CHECK(lmr_reduction(INT_MAX, 0) == 1);
+    CHECK(lmr_reduction(INT_MAX, 1) == 1);
+    CHECK(lmr_reduction(INT_MAX, 2) == lmr_reduction(256, 2));
+}
+
+void test_check_extension() {
+    // Границы: depth < 64 строго, ply < 2*root_depth строго.
+    CHECK(check_extension_allowed(63, 0, 1));
+    CHECK(check_extension_allowed(63, 1, 1));
+    CHECK(!check_extension_allowed(63, 2, 1));
+    CHECK(!check_extension_allowed(64, 0, 1));
+    CHECK(!check_extension_allowed(65, 0, 128));
+    for (const int root_depth : {1, 10, 128}) {
+        CHECK(check_extension_allowed(63, 2 * root_depth - 1, root_depth));
+        CHECK(!check_extension_allowed(63, 2 * root_depth, root_depth));
+        CHECK(!check_extension_allowed(63, 2 * root_depth + 1, root_depth));
+        CHECK(!check_extension_allowed(64, 0, root_depth));
+        CHECK(check_extension_allowed(0, 0, root_depth));
+    }
+    // root_depth == 0: ply < 0 невозможно при ply >= 0.
+    CHECK(!check_extension_allowed(1, 0, 0));
+}
+
+void test_known_draw_pv() {
+    // Инвариант pv[0] == bestmove на нетерминальном известном ничейном
+    // корне (26-й цикл): negamax возвращает 0 до заполнения PV, поэтому
+    // info обязан подставить fallback-ход result.best в PV. Мутант без
+    // этого fallback эмитит пустой PV при реальном bestmove.
+    const auto count_legal = [](Position& p) {
+        MoveList list;
+        generate_pseudo_legal(p, list);
+        int n = 0;
+        for (int i = 0; i < list.size; ++i) {
+            if (p.is_legal(list.moves[i])) {
+                ++n;
+            }
+        }
+        return n;
+    };
+    const char* draw_fens[] = {
+        "4k3/8/8/8/8/8/8/4K2R w - - 100 1", // rule50 >= 100
+        "8/8/4k3/8/8/4K3/8/8 w - - 0 1",    // KvK, недостаточный материал
+        "8/8/4k3/8/8/4K3/8/5B2 w - - 0 1",  // KB vs K, недостаточный материал
+    };
+    for (const char* fen : draw_fens) {
+        Position p;
+        CHECK(p.set(fen));
+        CHECK(count_legal(p) >= 2);
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 1;
+        std::atomic<bool> stop{false};
+        int info_count = 0;
+        SearchInfo last;
+        bool got_info = false;
+        const SearchResult res = search(p, limits, stop, tt, [&](const SearchInfo& info) {
+            last = info;
+            got_info = true;
+            ++info_count;
+        });
+        CHECK(got_info);
+        CHECK(info_count == 1);
+        CHECK(res.best != MOVE_NONE);
+        CHECK(p.is_legal(res.best));
+        CHECK(res.score == 0);
+        CHECK(res.depth == 1);
+        CHECK(last.depth == 1);
+        CHECK(!last.pv.empty());
+        if (!last.pv.empty()) {
+            CHECK(last.pv.size() == 1);
+            CHECK(last.pv[0] == res.best);
+            CHECK(p.is_legal(last.pv[0]));
+        }
+    }
+    // Известная ничья + searchmoves: PV обязан быть разрешённым ходом.
+    {
+        Position p;
+        CHECK(p.set("4k3/8/8/8/8/8/8/4K2R w - - 100 1"));
+        const Move h1h2 = p.move_from_uci("h1h2");
+        const Move e1d1 = p.move_from_uci("e1d1");
+        CHECK(h1h2 != MOVE_NONE && p.is_legal(h1h2));
+        CHECK(e1d1 != MOVE_NONE && p.is_legal(e1d1));
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 1;
+        limits.searchmoves = {h1h2, e1d1};
+        std::atomic<bool> stop{false};
+        SearchInfo last;
+        bool got_info = false;
+        const SearchResult res = search(p, limits, stop, tt, [&](const SearchInfo& info) {
+            last = info;
+            got_info = true;
+        });
+        CHECK(got_info);
+        CHECK(res.best == h1h2 || res.best == e1d1);
+        CHECK(!last.pv.empty());
+        if (!last.pv.empty()) {
+            CHECK(last.pv[0] == res.best);
+            CHECK(p.is_legal(last.pv[0]));
+        }
+    }
+    // Терминальный корень (мат/пат): PV пуст, best == MOVE_NONE —
+    // фейковый PV добавлять нельзя.
+    for (const char* fen : {"7k/6Q1/6K1/8/8/8/8/8 b - - 0 1", "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1"}) {
+        Position p;
+        CHECK(p.set(fen));
+        CHECK(count_legal(p) == 0);
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 1;
+        std::atomic<bool> stop{false};
+        int info_count = 0;
+        SearchInfo last;
+        bool got_info = false;
+        const SearchResult res = search(p, limits, stop, tt, [&](const SearchInfo& info) {
+            last = info;
+            got_info = true;
+            ++info_count;
+        });
+        CHECK(got_info);
+        CHECK(info_count == 1);
+        CHECK(res.best == MOVE_NONE);
+        CHECK(last.pv.empty());
+    }
+    // searchmoves без единого разрешённого легального хода
+    // (root_no_allowed): fallback MOVE_NONE, PV не должен становиться
+    // фейковым.
+    {
+        Position p;
+        CHECK(p.set("4k3/8/8/8/8/8/4r3/4K3 w - - 0 1"));
+        const Move bad = p.move_from_uci("e1e3");
+        CHECK(bad != MOVE_NONE);
+        CHECK(!p.is_legal(bad));
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 1;
+        limits.searchmoves = {bad};
+        std::atomic<bool> stop{false};
+        SearchInfo last;
+        bool got_info = false;
+        const SearchResult res = search(p, limits, stop, tt, [&](const SearchInfo& info) {
+            last = info;
+            got_info = true;
+        });
+        CHECK(got_info);
+        CHECK(res.best == MOVE_NONE);
+        CHECK(res.score == 0);
+        CHECK(last.pv.empty());
+    }
+    // Shortcut единственного хода не меняется: PV уже содержит ход.
+    {
+        Position p;
+        CHECK(p.set("7k/8/8/8/8/8/6q1/7K w - - 0 1"));
+        const Move expected = p.move_from_uci("h1g2");
+        CHECK(expected != MOVE_NONE && p.is_legal(expected));
+        CHECK(count_legal(p) == 1);
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 1;
+        std::atomic<bool> stop{false};
+        SearchInfo last;
+        bool got_info = false;
+        const SearchResult res = search(p, limits, stop, tt, [&](const SearchInfo& info) {
+            last = info;
+            got_info = true;
+        });
+        CHECK(got_info);
+        CHECK(res.best == expected);
+        CHECK(res.nodes == 0);
+        CHECK(last.pv.size() == 1 && last.pv[0] == expected);
+    }
+}
+
 void test_search() {
     Position pos;
     TranspositionTable tt(1);
@@ -449,6 +1023,41 @@ void test_search() {
     const SearchResult mate = search(pos, limits, stop, tt);
     CHECK(mate.best == make_move(SQ_B1, SQ_B8));
     CHECK(mate.score > 30000);
+
+    // Ранний выход после найденного мата (25-й цикл): при limits.depth=6
+    // (не infinite) поиск обязан остановиться на фактической глубине мата.
+    // Мутант с удалённым break в run() доходит до глубины 6 и эмитит лишние
+    // info-строки — его ловят точные depth/info_count.
+    {
+        // Мат в 1: Qb8#.
+        CHECK(pos.set("7k/8/6K1/8/8/8/8/1Q6 w - - 0 1"));
+        TranspositionTable tt_mate1(1);
+        SearchLimits mate1_limits;
+        mate1_limits.depth = 6;
+        std::atomic<bool> mate1_stop{false};
+        int mate1_info = 0;
+        const SearchResult mate1 = search(pos, mate1_limits, mate1_stop, tt_mate1,
+                                          [&](const SearchInfo&) { ++mate1_info; });
+        CHECK(mate1.best == make_move(SQ_B1, SQ_B8));
+        CHECK(mate1.score > 30000);
+        CHECK(mate1.depth == 1);
+        CHECK(mate1_info == 1);
+
+        // Мат в 2 (K+Q vs K): глубина 2/score 30997 при лимите 6.
+        CHECK(pos.set("1k6/8/2K5/8/8/7Q/8/8 w - - 0 1"));
+        TranspositionTable tt_mate2(1);
+        SearchLimits mate2_limits;
+        mate2_limits.depth = 6;
+        std::atomic<bool> mate2_stop{false};
+        int mate2_info = 0;
+        const SearchResult mate2 = search(pos, mate2_limits, mate2_stop, tt_mate2,
+                                          [&](const SearchInfo&) { ++mate2_info; });
+        CHECK(mate2.score == 30997);
+        CHECK(mate2.score > 30000);
+        CHECK(mate2.depth == 2);
+        CHECK(mate2_info == 2);
+        CHECK(mate2.best != MOVE_NONE && pos.is_legal(mate2.best));
+    }
 
     // Мат имеет приоритет над 50-ходовой ничьей (rule50=99 -> 100 после Qb8#).
     CHECK(pos.set("7k/8/6K1/8/8/8/8/1Q6 w - - 99 1"));
@@ -557,6 +1166,29 @@ void test_search() {
         CHECK(bishop_only.best != MOVE_NONE);
     }
 
+    // Регрессия 12-го цикла: три одноцветных слона (b1/d1/f1 — один
+    // цветовой комплекс) без пешек/ладей/ферзей/коней — недостаточный
+    // материал, ничья 0, а не +1033 по материальной оценке.
+    CHECK(pos.set("8/8/4k3/8/8/4K3/8/1B1B1B2 w - - 0 1"));
+    {
+        TranspositionTable tt_three_bishops(1);
+        SearchLimits three_limits;
+        three_limits.depth = 3;
+        std::atomic<bool> three_stop{false};
+        const SearchResult three_bishops = search(pos, three_limits, three_stop, tt_three_bishops);
+        CHECK(three_bishops.score == 0);
+        CHECK(three_bishops.best != MOVE_NONE);
+        CHECK(pos.is_legal(three_bishops.best));
+        // Положительный случай: два слона разных цветов (b1 и c1) —
+        // материал достаточен для мата, поиск не считает это ничьей.
+        CHECK(pos.set("8/8/4k3/8/8/4K3/8/1BB5 w - - 0 1"));
+        TranspositionTable tt_two_bishops(1);
+        const SearchResult two_bishops = search(pos, three_limits, three_stop, tt_two_bishops);
+        CHECK(two_bishops.score != 0);
+        CHECK(two_bishops.best != MOVE_NONE);
+        CHECK(pos.is_legal(two_bishops.best));
+    }
+
     // S2: историческое повторение на корне не обрывает поиск (ply==0 не
     // считает повторение ничьей), но повторения глубже корня ловятся.
     CHECK(pos.set(START_FEN));
@@ -602,6 +1234,58 @@ void test_search() {
         tt_rule.clear();
         const SearchResult fresh98 = search(pos, lim, st, tt_rule);
         CHECK(fresh98.score == 0);
+    }
+
+    // Регрессия 7-го цикла: hist + depth*depth в int переполнялся при
+    // неограниченной глубине (depth > ~46337). Позиция с rule50=98 быстро
+    // доходит до огромной глубины из-за 50-ходового правила, старый код
+    // падал под UBSan. С 12-го цикла глубина итераций явно зажата
+    // kMaxSearchDepth (128): глубина 50000 не выполняется, поиск обязан
+    // завершиться на капе легальным ходом и счётом 0.
+    {
+        Position deep_pos;
+        CHECK(deep_pos.set("7k/8/8/8/8/8/8/KQ6 w - - 98 1"));
+        TranspositionTable tt_deep(1);
+        SearchLimits deep_limits;
+        deep_limits.depth = 50000;
+        std::atomic<bool> deep_stop{false};
+        const SearchResult deep = search(deep_pos, deep_limits, deep_stop, tt_deep);
+        CHECK(deep.depth == kMaxSearchDepth);
+        CHECK(deep.score == 0);
+        CHECK(deep.best != MOVE_NONE);
+        CHECK(deep_pos.is_legal(deep.best));
+    }
+
+    // Регрессия 11-го цикла + кап 12-го: глубина kMaxSearchDepth+10 без
+    // callback-stop обязана вернуться ровно с капа — если кап убрать,
+    // вернётся 138 (быстрый discriminating тест на той же позиции
+    // rule50=98 KQ vs K, где итерации дёшевы из-за 50-ходового правила).
+    // Вход INT_MAX теперь тоже принимается без UB/зависания и без
+    // callback: кап выполняет 128 итераций и возвращает depth==кап.
+    {
+        Position max_pos;
+        CHECK(max_pos.set("7k/8/8/8/8/8/8/KQ6 w - - 98 1"));
+
+        TranspositionTable tt_over(1);
+        SearchLimits over_limits;
+        over_limits.depth = kMaxSearchDepth + 10;
+        std::atomic<bool> over_stop{false};
+        const SearchResult over_res = search(max_pos, over_limits, over_stop, tt_over);
+        CHECK(over_res.depth == kMaxSearchDepth);
+        CHECK(over_res.score == 0);
+        CHECK(over_res.best != MOVE_NONE);
+        CHECK(max_pos.is_legal(over_res.best));
+
+        CHECK(max_pos.set("7k/8/8/8/8/8/8/KQ6 w - - 98 1"));
+        TranspositionTable tt_max(1);
+        SearchLimits max_limits;
+        max_limits.depth = INT_MAX;
+        std::atomic<bool> max_stop{false};
+        const SearchResult max_res = search(max_pos, max_limits, max_stop, tt_max);
+        CHECK(max_res.depth == kMaxSearchDepth);
+        CHECK(max_res.score == 0);
+        CHECK(max_res.best != MOVE_NONE);
+        CHECK(max_pos.is_legal(max_res.best));
     }
 
     // Повторение не должно оставлять в TT ложную нулевую оценку.
@@ -686,19 +1370,21 @@ void test_search() {
         CHECK(nodes_pos.is_legal(node_depth.best));
     }
 
-    // U8: go infinite игнорирует movetime/depth/nodes и soft/hard time;
-    // единственный ограничитель — stop.
+    // U8: явные movetime/soft/hard действуют и в infinite, как depth/nodes;
+    // без явных временных лимитов infinite ограничивает только внешний stop.
     {
+        // Без явных лимитов (movetime/soft/hard == -1, depth/nodes == 0)
+        // поиск идёт до callback-stop на глубине >= 2.
         Position inf_pos;
         CHECK(inf_pos.set(START_FEN));
         TranspositionTable tt_inf(1);
         SearchLimits inf_limits;
         inf_limits.infinite = true;
-        inf_limits.depth = 1;
-        inf_limits.nodes = 1;
-        inf_limits.movetime = 0;
-        inf_limits.soft_time = 0;
-        inf_limits.hard_time = 0;
+        inf_limits.depth = 0;
+        inf_limits.nodes = 0;
+        inf_limits.movetime = -1;
+        inf_limits.soft_time = -1;
+        inf_limits.hard_time = -1;
         std::atomic<bool> inf_stop{false};
         int last_depth = 0;
         const SearchResult inf =
@@ -713,6 +1399,615 @@ void test_search() {
         CHECK(inf.nodes > 1);
         CHECK(inf.best != MOVE_NONE);
         CHECK(inf_pos.is_legal(inf.best));
+    }
+    {
+        // Явный movetime=0 в infinite завершается сразу, без углубления
+        // (fallback-ход), а не ждёт внешнего stop. Дедлайн уже прошёл до
+        // первой итерации: check_limits() в начале цикла глубины сразу
+        // останавливает поиск, поэтому info не эмитится вовсе. Мутант без
+        // этой пред-итерационной проверки успевает глубину 1 и info —
+        // его ловит именно info_count == 0 (проверено дифференциальной
+        // копией: без проверки depth=4/nodes=1024/info=4).
+        Position inf_mt_pos;
+        CHECK(inf_mt_pos.set(START_FEN));
+        TranspositionTable tt_inf_mt(1);
+        SearchLimits inf_mt_limits;
+        inf_mt_limits.infinite = true;
+        inf_mt_limits.movetime = 0;
+        std::atomic<bool> inf_mt_stop{false};
+        int inf_mt_info_count = 0;
+        const SearchResult inf_mt = search(inf_mt_pos, inf_mt_limits, inf_mt_stop, tt_inf_mt,
+                                           [&](const SearchInfo&) { ++inf_mt_info_count; });
+        CHECK(inf_mt.depth <= 1);
+        CHECK(inf_mt_info_count == 0);
+        CHECK(inf_mt.best != MOVE_NONE);
+        CHECK(inf_mt_pos.is_legal(inf_mt.best));
+
+        // Аналогично явные soft/hard=0 в infinite завершаются сразу:
+        // тот же истёкший дедлайн до первой итерации, info нет.
+        TranspositionTable tt_inf_tm(1);
+        SearchLimits inf_tm_limits;
+        inf_tm_limits.infinite = true;
+        inf_tm_limits.soft_time = 0;
+        inf_tm_limits.hard_time = 0;
+        std::atomic<bool> inf_tm_stop{false};
+        int inf_tm_info_count = 0;
+        const SearchResult inf_tm = search(inf_mt_pos, inf_tm_limits, inf_tm_stop, tt_inf_tm,
+                                           [&](const SearchInfo&) { ++inf_tm_info_count; });
+        CHECK(inf_tm.depth <= 1);
+        CHECK(inf_tm_info_count == 0);
+        CHECK(inf_tm.best != MOVE_NONE);
+        CHECK(inf_mt_pos.is_legal(inf_tm.best));
+    }
+    {
+        // Явный depth=1 в infinite останавливается на глубине <= 1.
+        Position inf_depth_pos;
+        CHECK(inf_depth_pos.set(START_FEN));
+        TranspositionTable tt_inf_depth(1);
+        SearchLimits inf_depth_limits;
+        inf_depth_limits.infinite = true;
+        inf_depth_limits.depth = 1;
+        std::atomic<bool> inf_depth_stop{false};
+        int max_depth = 0;
+        bool got_depth_info = false;
+        const SearchResult inf_depth = search(inf_depth_pos, inf_depth_limits, inf_depth_stop,
+                                              tt_inf_depth, [&](const SearchInfo& info) {
+                                                  got_depth_info = true;
+                                                  if (info.depth > max_depth) {
+                                                      max_depth = info.depth;
+                                                  }
+                                              });
+        CHECK(inf_depth.depth <= 1);
+        CHECK(got_depth_info);
+        CHECK(max_depth <= 1);
+        CHECK(inf_depth.best != MOVE_NONE);
+        CHECK(inf_depth_pos.is_legal(inf_depth.best));
+    }
+    {
+        // Явный nodes в infinite не превышается. При nodes=1 поиск может
+        // завершиться до первой итерации на fallback-ходе, поэтому depth
+        // не проверяем.
+        for (const long long node_limit : {1LL, 100LL}) {
+            Position inf_nodes_pos;
+            CHECK(inf_nodes_pos.set(START_FEN));
+            TranspositionTable tt_inf_nodes(1);
+            SearchLimits inf_nodes_limits;
+            inf_nodes_limits.infinite = true;
+            inf_nodes_limits.nodes = node_limit;
+            std::atomic<bool> inf_nodes_stop{false};
+            const SearchResult inf_nodes =
+                search(inf_nodes_pos, inf_nodes_limits, inf_nodes_stop, tt_inf_nodes);
+            CHECK(inf_nodes.nodes <= static_cast<std::uint64_t>(node_limit));
+            CHECK(inf_nodes.best != MOVE_NONE);
+            CHECK(inf_nodes_pos.is_legal(inf_nodes.best));
+        }
+    }
+
+    // Регрессия 3-го цикла: корневая ничья обязана считаться узлом и
+    // подчиняться лимиту узлов, иначе поиск до огромной глубины не
+    // останавливался (nodes 0, bestmove не приходил).
+    {
+        Position kvk;
+        CHECK(kvk.set("8/8/4k3/8/8/4K3/8/8 w - - 0 1"));
+        TranspositionTable tt_kvk(1);
+        SearchLimits kvk_limits;
+        kvk_limits.depth = 100000000;
+        kvk_limits.nodes = 1;
+        std::atomic<bool> kvk_stop{false};
+        int kvk_info_count = 0;
+        const SearchResult kvk_res =
+            search(kvk, kvk_limits, kvk_stop, tt_kvk, [&](const SearchInfo&) { ++kvk_info_count; });
+        CHECK(kvk_res.nodes == 1);
+        CHECK(kvk_res.score == 0);
+        CHECK(kvk_res.best != MOVE_NONE);
+        CHECK(kvk.is_legal(kvk_res.best));
+        CHECK(kvk_info_count == 1);
+    }
+
+    // searchmoves: корень ищет только разрешённые ходы.
+    {
+        Position sm_pos;
+        CHECK(sm_pos.set(START_FEN));
+        const Move e2e4 = sm_pos.move_from_uci("e2e4");
+        const Move d2d4 = sm_pos.move_from_uci("d2d4");
+        CHECK(e2e4 != MOVE_NONE && sm_pos.is_legal(e2e4));
+        CHECK(d2d4 != MOVE_NONE && sm_pos.is_legal(d2d4));
+        {
+            TranspositionTable tt_sm1(1);
+            SearchLimits sm1_limits;
+            sm1_limits.depth = 1;
+            sm1_limits.searchmoves = {e2e4};
+            std::atomic<bool> sm1_stop{false};
+            const SearchResult sm1 = search(sm_pos, sm1_limits, sm1_stop, tt_sm1);
+            CHECK(sm1.best == e2e4);
+            CHECK(sm_pos.is_legal(sm1.best));
+        }
+        {
+            TranspositionTable tt_sm2(1);
+            SearchLimits sm2_limits;
+            sm2_limits.depth = 1;
+            sm2_limits.searchmoves = {e2e4, d2d4};
+            std::atomic<bool> sm2_stop{false};
+            const SearchResult sm2 = search(sm_pos, sm2_limits, sm2_stop, tt_sm2);
+            CHECK(sm2.best == e2e4 || sm2.best == d2d4);
+            CHECK(sm_pos.is_legal(sm2.best));
+        }
+        {
+            // Глубже одной итерации корень по-прежнему ограничен списком.
+            TranspositionTable tt_sm3(1);
+            SearchLimits sm3_limits;
+            sm3_limits.depth = 3;
+            sm3_limits.searchmoves = {e2e4, d2d4};
+            std::atomic<bool> sm3_stop{false};
+            const SearchResult sm3 = search(sm_pos, sm3_limits, sm3_stop, tt_sm3);
+            CHECK(sm3.best == e2e4 || sm3.best == d2d4);
+            CHECK(sm_pos.is_legal(sm3.best));
+        }
+    }
+
+    // searchmoves + TT: корневая запись хранит оценку подмножества ходов
+    // и не должна попадать в TT (иначе загрязнит не-корневые узлы).
+    {
+        Position tt_sm_pos;
+        CHECK(tt_sm_pos.set("4k3/8/8/8/3Q4/8/1p6/n3K3 w - - 0 1"));
+        const Move e1e2 = tt_sm_pos.move_from_uci("e1e2");
+        CHECK(e1e2 != MOVE_NONE && tt_sm_pos.is_legal(e1e2));
+        // Минимум два разрешённых хода: иначе shortcut единственного
+        // хода вернёт результат до negamax и тест пройдёт даже при
+        // снятом guard записи корня в TT.
+        const Move d4b2 = tt_sm_pos.move_from_uci("d4b2");
+        CHECK(d4b2 != MOVE_NONE && tt_sm_pos.is_legal(d4b2));
+        {
+            TranspositionTable tt_sm_root(1);
+            SearchLimits sm_root_limits;
+            sm_root_limits.depth = 3;
+            sm_root_limits.searchmoves = {e1e2, d4b2};
+            std::atomic<bool> sm_root_stop{false};
+            const SearchResult sm_root =
+                search(tt_sm_pos, sm_root_limits, sm_root_stop, tt_sm_root);
+            CHECK(sm_root.best == e1e2 || sm_root.best == d4b2);
+            CHECK(sm_root.best != MOVE_NONE && tt_sm_pos.is_legal(sm_root.best));
+            CHECK(tt_sm_root.probe(tt_sm_pos.key()) == nullptr);
+        }
+        {
+            // Контроль: без searchmoves корневая запись пишется как раньше.
+            TranspositionTable tt_plain_root(1);
+            SearchLimits plain_root_limits;
+            plain_root_limits.depth = 1;
+            std::atomic<bool> plain_root_stop{false};
+            const SearchResult plain_root =
+                search(tt_sm_pos, plain_root_limits, plain_root_stop, tt_plain_root);
+            CHECK(plain_root.best != MOVE_NONE && tt_sm_pos.is_legal(plain_root.best));
+            CHECK(tt_plain_root.probe(tt_sm_pos.key()) != nullptr);
+        }
+    }
+
+    // searchmoves + рокировка: fallback обязан проверять полную легальность
+    // (mover_king_safe не ловит битую транзитную клетку f1).
+    {
+        Position illegal_castle;
+        CHECK(illegal_castle.set("4k3/8/8/8/8/8/5r2/R3K2R w KQ - 0 1"));
+        const Move bad_oo = illegal_castle.move_from_uci("e1g1");
+        CHECK(bad_oo != MOVE_NONE && move_flag(bad_oo) == CASTLING);
+        CHECK(!illegal_castle.is_legal(bad_oo));
+        {
+            TranspositionTable tt_bad_castle(1);
+            SearchLimits bad_castle_limits;
+            bad_castle_limits.depth = 1;
+            bad_castle_limits.searchmoves = {bad_oo};
+            std::atomic<bool> bad_castle_stop{false};
+            const SearchResult bad_castle =
+                search(illegal_castle, bad_castle_limits, bad_castle_stop, tt_bad_castle);
+            CHECK(bad_castle.best != bad_oo);
+            CHECK(bad_castle.best == MOVE_NONE);
+            CHECK(bad_castle.score == 0);
+        }
+
+        Position legal_castle;
+        CHECK(legal_castle.set("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1"));
+        const Move good_oo = legal_castle.move_from_uci("e1g1");
+        CHECK(good_oo != MOVE_NONE && move_flag(good_oo) == CASTLING);
+        CHECK(legal_castle.is_legal(good_oo));
+        {
+            TranspositionTable tt_good_castle(1);
+            SearchLimits good_castle_limits;
+            good_castle_limits.depth = 1;
+            good_castle_limits.searchmoves = {good_oo};
+            std::atomic<bool> good_castle_stop{false};
+            const SearchResult good_castle =
+                search(legal_castle, good_castle_limits, good_castle_stop, tt_good_castle);
+            CHECK(good_castle.best == good_oo);
+            CHECK(legal_castle.is_legal(good_castle.best));
+        }
+    }
+
+    // searchmoves без разрешённых ходов в позиции в шахе: ложного мата
+    // быть не должно. Позиция в шахе от ладьи e2, легальных ходов три
+    // (Kd1/Kf1/Kxe2); searchmoves={e1e3} — ход существует синтаксически,
+    // но нелегален. Ожидаем нейтральный 0/MOVE_NONE, а без searchmoves —
+    // обычный легальный ход с не-матовой оценкой. Фактически заматованный
+    // корень с тем же нелегальным searchmoves по-прежнему даёт мат.
+    {
+        Position check_pos;
+        CHECK(check_pos.set("4k3/8/8/8/8/8/4r3/4K3 w - - 0 1"));
+        CHECK(check_pos.in_check());
+        MoveList check_list;
+        generate_pseudo_legal(check_pos, check_list);
+        int check_legal_count = 0;
+        for (int i = 0; i < check_list.size; ++i) {
+            if (check_pos.is_legal(check_list.moves[i])) {
+                ++check_legal_count;
+            }
+        }
+        CHECK(check_legal_count >= 2);
+        const Move bad_king = check_pos.move_from_uci("e1e3");
+        CHECK(bad_king != MOVE_NONE);
+        CHECK(!check_pos.is_legal(bad_king));
+        {
+            TranspositionTable tt_check_sm(1);
+            SearchLimits check_sm_limits;
+            check_sm_limits.depth = 3;
+            check_sm_limits.searchmoves = {bad_king};
+            std::atomic<bool> check_sm_stop{false};
+            const SearchResult check_sm =
+                search(check_pos, check_sm_limits, check_sm_stop, tt_check_sm);
+            CHECK(check_sm.best == MOVE_NONE);
+            CHECK(check_sm.score == 0);
+            CHECK(check_sm.score != -31000);
+            CHECK(check_sm.depth == 1);
+        }
+        {
+            TranspositionTable tt_check_plain(1);
+            SearchLimits check_plain_limits;
+            check_plain_limits.depth = 3;
+            std::atomic<bool> check_plain_stop{false};
+            const SearchResult check_plain =
+                search(check_pos, check_plain_limits, check_plain_stop, tt_check_plain);
+            CHECK(check_plain.best != MOVE_NONE);
+            CHECK(check_pos.is_legal(check_plain.best));
+            CHECK(check_plain.score != -31000);
+            CHECK(check_plain.score > -30000);
+        }
+        {
+            Position mated_pos;
+            CHECK(mated_pos.set("7k/6Q1/6K1/8/8/8/8/8 b - - 0 1"));
+            CHECK(mated_pos.in_check());
+            const Move bad_mated = mated_pos.move_from_uci("h8g8");
+            CHECK(bad_mated != MOVE_NONE);
+            CHECK(!mated_pos.is_legal(bad_mated));
+            TranspositionTable tt_mated_sm(1);
+            SearchLimits mated_sm_limits;
+            mated_sm_limits.depth = 3;
+            mated_sm_limits.searchmoves = {bad_mated};
+            std::atomic<bool> mated_sm_stop{false};
+            const SearchResult mated_sm =
+                search(mated_pos, mated_sm_limits, mated_sm_stop, tt_mated_sm);
+            CHECK(mated_sm.best == MOVE_NONE);
+            CHECK(mated_sm.score == -31000);
+        }
+    }
+
+    // Shortcut 13-го цикла: ровно один легальный корневой ход играется
+    // сразу (CONCEPT.md «Одиночный ход играем сразу»), без итеративного
+    // поиска — go movetime 3000 на такой позиции не тратит 3 с.
+    {
+        Position single;
+        CHECK(single.set("7k/8/8/8/8/8/6q1/7K w - - 0 1"));
+        // Программная проверка предпосылки: легальных ходов ровно один,
+        // и это Kxg2 (ферзь на g2 не защищён, остальные клетки короля
+        // под ударом ферзя).
+        MoveList single_list;
+        generate_pseudo_legal(single, single_list);
+        int legal_count = 0;
+        Move only_move = MOVE_NONE;
+        for (int i = 0; i < single_list.size; ++i) {
+            const Move m = single_list.moves[i];
+            if (single.is_legal(m)) {
+                ++legal_count;
+                only_move = m;
+            }
+        }
+        const Move expected = single.move_from_uci("h1g2");
+        CHECK(expected != MOVE_NONE);
+        CHECK(single.is_legal(expected));
+        CHECK(legal_count == 1);
+        CHECK(only_move == expected);
+
+        TranspositionTable tt_single(1);
+        SearchLimits single_limits;
+        single_limits.movetime = 3000;
+        std::atomic<bool> single_stop{false};
+        int single_info_count = 0;
+        SearchInfo single_last;
+        const auto single_start = std::chrono::steady_clock::now();
+        const SearchResult single_res =
+            search(single, single_limits, single_stop, tt_single, [&](const SearchInfo& info) {
+                single_last = info;
+                ++single_info_count;
+            });
+        const long long single_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                std::chrono::steady_clock::now() - single_start)
+                                                .count();
+        CHECK(single_res.best == expected);
+        CHECK(single_res.nodes == 0); // явный индикатор shortcut
+        CHECK(single_res.score == 0);
+        CHECK(single_res.depth == 1);
+        CHECK(single_elapsed_ms < 1000);
+        CHECK(single_info_count == 1);
+        CHECK(single_last.nodes == 0);
+        CHECK(single_last.pv.size() == 1 && single_last.pv[0] == expected);
+
+        // searchmoves с ровно одним разрешённым ходом — тоже shortcut,
+        // даже если легальных ходов в позиции много.
+        Position sm_single;
+        CHECK(sm_single.set(START_FEN));
+        const Move e2e4 = sm_single.move_from_uci("e2e4");
+        CHECK(e2e4 != MOVE_NONE && sm_single.is_legal(e2e4));
+        TranspositionTable tt_sm_single(1);
+        SearchLimits sm_single_limits;
+        sm_single_limits.movetime = 3000;
+        sm_single_limits.searchmoves = {e2e4};
+        std::atomic<bool> sm_single_stop{false};
+        const auto sm_start = std::chrono::steady_clock::now();
+        const SearchResult sm_single_res =
+            search(sm_single, sm_single_limits, sm_single_stop, tt_sm_single);
+        const long long sm_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            std::chrono::steady_clock::now() - sm_start)
+                                            .count();
+        CHECK(sm_single_res.best == e2e4);
+        CHECK(sm_single_res.nodes == 0);
+        CHECK(sm_elapsed_ms < 1000);
+
+        // Дедупликация searchmoves: {m, m} — всё ещё ровно один разрешённый
+        // ход, shortcut обязан сработать (nodes==0, depth==1, одна info с pv
+        // из этого хода), несмотря на depth=4 в лимитах. Мутант без
+        // дедупликации в first_legal_moves считает дубли отдельными ходами,
+        // shortcut не срабатывает, и поиск идёт на глубину 4 (nodes>0).
+        {
+            TranspositionTable tt_dup(1);
+            SearchLimits dup_limits;
+            dup_limits.depth = 4;
+            dup_limits.searchmoves = {e2e4, e2e4};
+            std::atomic<bool> dup_stop{false};
+            int dup_info_count = 0;
+            SearchInfo dup_last;
+            const SearchResult dup_res =
+                search(sm_single, dup_limits, dup_stop, tt_dup, [&](const SearchInfo& info) {
+                    dup_last = info;
+                    ++dup_info_count;
+                });
+            CHECK(dup_res.best == e2e4);
+            CHECK(dup_res.nodes == 0);
+            CHECK(dup_res.depth == 1);
+            CHECK(dup_info_count == 1);
+            CHECK(dup_last.depth == 1 && dup_last.nodes == 0);
+            CHECK(dup_last.pv.size() == 1 && dup_last.pv[0] == e2e4);
+        }
+        // Контроль: дубли плюс второй различный ход — shortcut уже не
+        // срабатывает, поиск идёт как обычно (nodes>0).
+        {
+            const Move d2d4_dup = sm_single.move_from_uci("d2d4");
+            CHECK(d2d4_dup != MOVE_NONE && sm_single.is_legal(d2d4_dup));
+            TranspositionTable tt_dup2(1);
+            SearchLimits dup2_limits;
+            dup2_limits.depth = 2;
+            dup2_limits.searchmoves = {e2e4, e2e4, d2d4_dup};
+            std::atomic<bool> dup2_stop{false};
+            const SearchResult dup2_res = search(sm_single, dup2_limits, dup2_stop, tt_dup2);
+            CHECK(dup2_res.nodes > 0);
+            CHECK(dup2_res.best == e2e4 || dup2_res.best == d2d4_dup);
+            CHECK(sm_single.is_legal(dup2_res.best));
+        }
+
+        // Позиция с 2+ ходами shortcut не срабатывает: поиск идёт как обычно.
+        Position many;
+        CHECK(many.set(START_FEN));
+        TranspositionTable tt_many(1);
+        SearchLimits many_limits;
+        many_limits.depth = 2;
+        std::atomic<bool> many_stop{false};
+        const SearchResult many_res = search(many, many_limits, many_stop, tt_many);
+        CHECK(many_res.nodes > 0);
+        CHECK(many_res.best != MOVE_NONE);
+        CHECK(many.is_legal(many_res.best));
+
+        // Известная ничья (rule50=100) с ровно одним ходом: тот же
+        // shortcut (nodes 0, score 0, depth 1, одна info с pv хода),
+        // как обещает CONCEPT.md; терминальные корни не затрагиваются.
+        Position draw_single;
+        CHECK(draw_single.set("7k/8/8/8/8/8/6q1/7K w - - 100 1"));
+        const Move draw_expected = draw_single.move_from_uci("h1g2");
+        CHECK(draw_expected != MOVE_NONE && draw_single.is_legal(draw_expected));
+        TranspositionTable tt_draw_single(1);
+        SearchLimits draw_single_limits;
+        draw_single_limits.depth = 3;
+        std::atomic<bool> draw_single_stop{false};
+        int draw_single_info_count = 0;
+        SearchInfo draw_single_last;
+        const SearchResult draw_single_res =
+            search(draw_single, draw_single_limits, draw_single_stop, tt_draw_single,
+                   [&](const SearchInfo& info) {
+                       draw_single_last = info;
+                       ++draw_single_info_count;
+                   });
+        CHECK(draw_single_res.best == draw_expected);
+        CHECK(draw_single_res.nodes == 0);
+        CHECK(draw_single_res.score == 0);
+        CHECK(draw_single_res.depth == 1);
+        CHECK(draw_single_info_count == 1);
+        CHECK(draw_single_last.nodes == 0 && draw_single_last.score == 0);
+        CHECK(draw_single_last.depth == 1);
+        CHECK(draw_single_last.pv.size() == 1 && draw_single_last.pv[0] == draw_expected);
+
+        // Shortcut при уже установленном внешнем stop: info не эмитится
+        // (подавление ponder остаётся в UCI-обёртке), но результат с
+        // fallback-ходом возвращается для обычного stop/bestmove.
+        TranspositionTable tt_stopped_single(1);
+        SearchLimits stopped_single_limits;
+        stopped_single_limits.depth = 3;
+        std::atomic<bool> stopped_single_stop{true};
+        int stopped_single_info_count = 0;
+        const SearchResult stopped_single_res =
+            search(single, stopped_single_limits, stopped_single_stop, tt_stopped_single,
+                   [&](const SearchInfo&) { ++stopped_single_info_count; });
+        CHECK(stopped_single_res.best == expected);
+        CHECK(stopped_single_info_count == 0);
+
+        // Shortcut при истёкшем дедлайне (movetime 0, без внешнего stop):
+        // info не эмитится — только проверка внешнего stop в shortcut
+        // пропустила бы строку (мутант !check_limits() -> stop-only).
+        TranspositionTable tt_deadline_single(1);
+        SearchLimits deadline_single_limits;
+        deadline_single_limits.movetime = 0;
+        deadline_single_limits.infinite = false;
+        std::atomic<bool> deadline_single_stop{false};
+        int deadline_single_info_count = 0;
+        const SearchResult deadline_single_res =
+            search(single, deadline_single_limits, deadline_single_stop, tt_deadline_single,
+                   [&](const SearchInfo&) { ++deadline_single_info_count; });
+        CHECK(deadline_single_res.best == expected);
+        CHECK(single.is_legal(deadline_single_res.best));
+        CHECK(deadline_single_res.nodes == 0);
+        CHECK(deadline_single_res.depth == 1);
+        CHECK(deadline_single_res.score == 0);
+        CHECK(deadline_single_info_count == 0);
+    }
+
+    // TM: насыщение 24 ч для remaining/increment и hard-cap 0.81*usable.
+    {
+        const TimeBudget saturated = compute_time_budget(30LL * 60 * 60 * 1000, 0, 20);
+        CHECK(saturated.soft_ms == 4319998);
+        CHECK(saturated.hard_ms == 12959994);
+        const TimeBudget huge_increment = compute_time_budget(1000, LLONG_MAX, 0);
+        CHECK(huge_increment.soft_ms == 785);
+        CHECK(huge_increment.hard_ms == 785);
+        // Чувствителен именно к верхней границе increment (24 ч): при
+        // remaining=1000 результат выше тот же и без неё (hard-cap режет).
+        // Здесь: increment clampится в 86400000, usable=86399970,
+        // base=86399970/20 + 86400000/2 = 4319998 + 43200000 = 47519998,
+        // hard=min(3*base, 81*usable/100)=min(142559994, 69983975)=69983975.
+        // Без верхнего clamp increment base насытился бы в 24 ч, и
+        // hard < soft притянул бы soft к hard: было бы (69983975, 69983975).
+        const TimeBudget huge_increment_24h =
+            compute_time_budget(24LL * 60 * 60 * 1000, LLONG_MAX, 0);
+        CHECK(huge_increment_24h.soft_ms == 47519998);
+        CHECK(huge_increment_24h.hard_ms == 69983975);
+        // Ветка movestogo: remaining=1000, increment=0 -> usable=970,
+        // hard-cap = 81*970/100 = 785.
+        // div=1: base=970, hard=min(2910,785)=785, soft=785 (785 < 970).
+        const TimeBudget movestogo1 = compute_time_budget(1000, 0, 1);
+        CHECK(movestogo1.soft_ms == 785);
+        CHECK(movestogo1.hard_ms == 785);
+        // div=2: base=485, hard=min(1455,785)=785, soft=485.
+        const TimeBudget movestogo2 = compute_time_budget(1000, 0, 2);
+        CHECK(movestogo2.soft_ms == 485);
+        CHECK(movestogo2.hard_ms == 785);
+        // div=20 (movestogo=0): base=48, hard=min(144,785)=144.
+        const TimeBudget movestogo0 = compute_time_budget(1000, 0, 0);
+        CHECK(movestogo0.soft_ms == 48);
+        CHECK(movestogo0.hard_ms == 144);
+        // Чувствительный к clamp тест: без clamp(0..24ч) отрицательный
+        // increment дал бы отрицательные soft/hard (base = 48 - 50000).
+        // С clamp: usable=970, base=970/20+0=48, hard=min(144, 785)=144.
+        const TimeBudget negative_increment = compute_time_budget(1000, -100000, 0);
+        CHECK(negative_increment.soft_ms == 48);
+        CHECK(negative_increment.hard_ms == 144);
+        // Регрессия 7-го цикла: при большом movestogo base округляется в 0,
+        // и минимум kMinThink=20 должен поднимать soft/hard, но не выше
+        // hard-cap floor(0.81*usable).
+        // remaining=100: usable=70, div=100, base=0, hard-cap=56,
+        // hard=min(max(0,20),56)=20, soft=20.
+        const TimeBudget big_movestogo = compute_time_budget(100, 0, 100);
+        CHECK(big_movestogo.soft_ms == 20);
+        CHECK(big_movestogo.hard_ms == 20);
+        // remaining=40: usable=10, base=0, hard-cap=8, hard=8, soft=8.
+        const TimeBudget tiny_movestogo = compute_time_budget(40, 0, 100);
+        CHECK(tiny_movestogo.soft_ms == 8);
+        CHECK(tiny_movestogo.hard_ms == 8);
+        // remaining=100, div=20: usable=70, base=3, hard=min(max(9,20),56)=20,
+        // soft поднимается с 3 до 20.
+        const TimeBudget small_base = compute_time_budget(100, 0, 0);
+        CHECK(small_base.soft_ms == 20);
+        CHECK(small_base.hard_ms == 20);
+        // usable=3 (remaining=33) — первая точка выше отсечения usable<=2:
+        // base=0, hard_cap=floor(81*3/100)=2, hard=min(max(0,20),2)=2,
+        // soft=min(hard,20)=2. Мутант `usable <= 3 -> {0,0}` здесь падает.
+        const TimeBudget usable3 = compute_time_budget(33, 0, 0);
+        CHECK(usable3.soft_ms == 2);
+        CHECK(usable3.hard_ms == 2);
+        // usable=4 (remaining=34): hard_cap=floor(81*4/100)=3 — аналогично {3,3}.
+        const TimeBudget usable4 = compute_time_budget(34, 0, 0);
+        CHECK(usable4.soft_ms == 3);
+        CHECK(usable4.hard_ms == 3);
+        // usable<=2 по-прежнему {0,0}, даже с большим increment.
+        const TimeBudget almost_no_time = compute_time_budget(32, 1000, 0);
+        CHECK(almost_no_time.soft_ms == 0);
+        CHECK(almost_no_time.hard_ms == 0);
+        const TimeBudget no_time = compute_time_budget(30, 1000, 0);
+        CHECK(no_time.soft_ms == 0);
+        CHECK(no_time.hard_ms == 0);
+        const TimeBudget no_clock = compute_time_budget(-1, 0, 0);
+        CHECK(no_clock.soft_ms == -1);
+        CHECK(no_clock.hard_ms == -1);
+    }
+
+    // Регрессия 3-го цикла: infinite на терминальной позиции / корневой
+    // известной ничьей не должен гонять итерации 1..64. Одной итерации
+    // достаточно; в UCI-режиме дальше ждёт внешний stop. Корректный код
+    // без внешнего stop эмитит ровно одну info (depth=1): проверки ниже
+    // требуют == 1, чтобы ловить и отсутствие info, и лишние итерации.
+    {
+        for (const char* fen :
+             {"7k/6Q1/6K1/8/8/8/8/8 b - - 100 1", "7k/6Q1/6K1/8/8/8/8/8 b - - 0 1"}) {
+            Position mated_pos;
+            CHECK(mated_pos.set(fen));
+            TranspositionTable tt_mated_inf(1);
+            SearchLimits mated_inf_limits;
+            mated_inf_limits.infinite = true;
+            std::atomic<bool> mated_inf_stop{false};
+            int mated_info_count = 0;
+            const SearchResult mated_inf =
+                search(mated_pos, mated_inf_limits, mated_inf_stop, tt_mated_inf,
+                       [&](const SearchInfo&) { ++mated_info_count; });
+            CHECK(mated_info_count == 1);
+            CHECK(mated_inf.best == MOVE_NONE);
+            CHECK(mated_inf.score < -30000);
+        }
+        for (const char* fen :
+             {"7k/5Q2/6K1/8/8/8/8/8 b - - 100 1", "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1"}) {
+            Position stale_pos;
+            CHECK(stale_pos.set(fen));
+            TranspositionTable tt_stale_inf(1);
+            SearchLimits stale_inf_limits;
+            stale_inf_limits.infinite = true;
+            std::atomic<bool> stale_inf_stop{false};
+            int stale_info_count = 0;
+            const SearchResult stale_inf =
+                search(stale_pos, stale_inf_limits, stale_inf_stop, tt_stale_inf,
+                       [&](const SearchInfo&) { ++stale_info_count; });
+            CHECK(stale_info_count == 1);
+            CHECK(stale_inf.best == MOVE_NONE);
+            CHECK(stale_inf.score == 0);
+        }
+        // Корневая известная ничья с легальными ходами: одна итерация,
+        // score 0 и легальный fallback-ход.
+        for (const char* fen :
+             {"7k/8/8/8/8/8/8/KQ6 w - - 100 1", "8/8/4k3/8/8/4K3/8/8 w - - 0 1"}) {
+            Position draw_pos;
+            CHECK(draw_pos.set(fen));
+            TranspositionTable tt_draw_inf(1);
+            SearchLimits draw_inf_limits;
+            draw_inf_limits.infinite = true;
+            std::atomic<bool> draw_inf_stop{false};
+            int draw_info_count = 0;
+            const SearchResult draw_inf =
+                search(draw_pos, draw_inf_limits, draw_inf_stop, tt_draw_inf,
+                       [&](const SearchInfo&) { ++draw_info_count; });
+            CHECK(draw_info_count == 1);
+            CHECK(draw_inf.score == 0);
+            CHECK(draw_inf.best != MOVE_NONE);
+            CHECK(draw_pos.is_legal(draw_inf.best));
+        }
     }
 
     // S4/check extension: поиск в шахе находит мат в один Qxg4#.
@@ -742,6 +2037,56 @@ void test_search() {
         CHECK(nmp_res.depth == 14);
         CHECK(nmp_res.best == nmp_pos.move_from_uci("b1c3"));
         CHECK(nmp_res.score == 0);
+    }
+
+    // Регрессия 14-го цикла: пат после null-хода. В поиске этой позиции
+    // на глубине 6 встречаются узлы (depth>=3, не шах, rule50<90,
+    // не пешечный материал, static eval >= beta при beta<=0), где после
+    // do_null() соперник остаётся без легальных ходов и не под шахом.
+    // Дочерний negamax возвращал 0 с rep_dependent=false, и старый код
+    // принимал это за NMP-cutoff. После фикса null-поиск там не
+    // применяется и идут реальные ходы: nodes отличается от старого
+    // кода (41467 против корректных 45510 при TT 1 МБ, проверено
+    // дифференциальной копией без гарда opponent_has_move; score/best
+    // у мутанта те же — дискриминирует именно точный nodes).
+    // Позиция — вариант исходной из 14-го цикла (3B3k/1q3Q2/... d5):
+    // после детерминизации порядка равных ходов на исходной позиции
+    // мутант на глубине 5 больше не отличается, а здесь отличается
+    // уже на глубине 6.
+    {
+        Position nmp_stale;
+        CHECK(nmp_stale.set("2B4k/1q6/4Q1K1/8/8/8/8/8 b - - 0 1"));
+        TranspositionTable tt_nmp_stale(1);
+        SearchLimits nmp_stale_limits;
+        nmp_stale_limits.depth = 6;
+        std::atomic<bool> nmp_stale_stop{false};
+        const SearchResult nmp_stale_res =
+            search(nmp_stale, nmp_stale_limits, nmp_stale_stop, tt_nmp_stale);
+        CHECK(nmp_stale_res.depth == 6);
+        CHECK(nmp_stale_res.best == nmp_stale.move_from_uci("b7b1"));
+        CHECK(nmp_stale_res.score == 0);
+        CHECK(nmp_stale_res.nodes == 45510);
+    }
+
+    // Регрессия запрета второго null подряд: на этой позиции на глубине 8
+    // узел сразу после null-хода дважды удовлетворяет условиям NMP
+    // (depth>=3, не шах, static eval >= beta, непешечный материал), но
+    // allow_null=false. Диагностический счётчик blocked_double_nulls > 0;
+    // при мутанте allow_null=false -> true в рекурсивном вызове после
+    // do_null счётчик равен 0 (и nodes уходят: 39160 против 39157,
+    // score тот же; проверено дифференциальной копией).
+    {
+        Position dn_pos;
+        CHECK(dn_pos.set("2k3r1/pp3ppp/8/8/8/8/PP3PPP/2K3R1 w - - 0 1"));
+        TranspositionTable tt_dn(1);
+        SearchLimits dn_limits;
+        dn_limits.depth = 8;
+        std::atomic<bool> dn_stop{false};
+        const SearchResult dn_res = search(dn_pos, dn_limits, dn_stop, tt_dn);
+        CHECK(dn_res.depth == 8);
+        CHECK(dn_res.score == 7);
+        CHECK(dn_res.nodes == 39157);
+        CHECK(dn_res.blocked_double_nulls >= 1);
     }
 
     // TT: корневая запись EXACT с корректным best/rule50, дочерние записи
@@ -851,12 +2196,30 @@ void test_search() {
             CHECK(entry_b->rule50 == child_b.rule50());
         }
 
-        // Результат с прогретым чужой историей TT совпадает со свежим TT.
+        // Результат с прогретым чужой историей TT совпадает со свежим TT:
+        // score, best, depth и финальная PV из info (nodes не сравниваем —
+        // при прогретом TT поиск может пройти меньше узлов).
         TranspositionTable tt_history_fresh(1);
-        const SearchResult shared_res = search(hist_b, history_limits, history_stop, tt_history);
-        const SearchResult fresh_res =
-            search(hist_b, history_limits, history_stop, tt_history_fresh);
+        SearchInfo shared_last_info;
+        SearchInfo fresh_last_info;
+        bool shared_got_info = false;
+        bool fresh_got_info = false;
+        const SearchResult shared_res =
+            search(hist_b, history_limits, history_stop, tt_history, [&](const SearchInfo& info) {
+                shared_last_info = info;
+                shared_got_info = true;
+            });
+        const SearchResult fresh_res = search(hist_b, history_limits, history_stop,
+                                              tt_history_fresh, [&](const SearchInfo& info) {
+                                                  fresh_last_info = info;
+                                                  fresh_got_info = true;
+                                              });
+        CHECK(shared_got_info);
+        CHECK(fresh_got_info);
         CHECK(shared_res.score == fresh_res.score);
+        CHECK(shared_res.best == fresh_res.best);
+        CHECK(shared_res.depth == fresh_res.depth);
+        CHECK(shared_last_info.pv == fresh_last_info.pv);
 
         // rule50 — часть ключа cutoff: та же доска с другим rule50 обновляет
         // запись под новое значение счётчика.
@@ -888,6 +2251,78 @@ void test_search() {
         }
     }
 
+    // Гарды futility/NMP (25-й цикл): позиции подобраны фаззингом вне репо
+    // так, что удаление каждого гарда меняет score/best/nodes (точные
+    // значения проверены на дифференциальных копиях с мутантами).
+    {
+        // C3: NMP-гард has_non_pawn_material. Позиция — только пешки и
+        // короли (гарда нет, NMP запрещён корректно). Мутант без гарда:
+        // score=-1/best=e1e2/nodes=4253 против корректных 0/a2a4/10016.
+        Position pawn_pos;
+        CHECK(pawn_pos.set("4k3/pppp4/8/8/8/8/PPPP4/4K3 w - - 0 1"));
+        TranspositionTable tt_pawn_nmp(1);
+        SearchLimits pawn_limits;
+        pawn_limits.depth = 7;
+        std::atomic<bool> pawn_stop{false};
+        const SearchResult pawn_res = search(pawn_pos, pawn_limits, pawn_stop, tt_pawn_nmp);
+        CHECK(pawn_res.depth == 7);
+        CHECK(pawn_res.score == 0);
+        CHECK(pawn_res.best == pawn_pos.move_from_uci("a2a4"));
+        CHECK(pawn_res.nodes == 10016);
+        CHECK(pawn_res.best != MOVE_NONE && pawn_pos.is_legal(pawn_res.best));
+    }
+    {
+        // C2+C4: одна позиция ловит оба гарда (rule50 92 base, после четырёх
+        // тихих полуходов 96). Мутант futility-гарда rule50<100:
+        // best=e2e1/nodes=21066. Мутант NMP-гарда rule50<90:
+        // score=660/best=c1c7/nodes=18476. Корректно: 0/c1c6/15902.
+        // Ходы играются на живой позиции, чтобы история повторений
+        // совпала с фаззинговой (поиск читает history_states).
+        Position fifty_pos;
+        CHECK(fifty_pos.set("8/8/4k3/8/8/4K3/8/2R1R3 w - - 92 1"));
+        for (const char* uci : {"e1e2", "e6f7", "e3e4", "f7e6"}) {
+            const Move m = fifty_pos.move_from_uci(uci);
+            CHECK(m != MOVE_NONE && fifty_pos.is_legal(m));
+            fifty_pos.make_move(m);
+        }
+        CHECK(fifty_pos.rule50() == 96);
+        TranspositionTable tt_fifty_guard(1);
+        SearchLimits fifty_limits;
+        fifty_limits.depth = 6;
+        std::atomic<bool> fifty_stop{false};
+        const SearchResult fifty_res = search(fifty_pos, fifty_limits, fifty_stop, tt_fifty_guard);
+        CHECK(fifty_res.depth == 6);
+        CHECK(fifty_res.score == 0);
+        CHECK(fifty_res.best == fifty_pos.move_from_uci("c1c6"));
+        CHECK(fifty_res.nodes == 15902);
+        CHECK(fifty_res.best != MOVE_NONE && fifty_pos.is_legal(fifty_res.best));
+    }
+    {
+        // C1: futility-гард повторения (rep_it->second >= 2). История с
+        // обратимыми циклами ладья/король: позиция в истории встречается
+        // дважды+, и тихий futility-ход на глубине 1 в неё проверяем.
+        // Мутант без гарда: nodes=2795 против корректных 2983 (score/best
+        // совпадают — дискриминирует именно точный nodes).
+        Position rep_pos;
+        CHECK(rep_pos.set("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"));
+        for (const char* uci : {"b4b1", "c7c5", "b1g1", "h5h7", "g1c1", "h7h8", "c1g1", "h8h7",
+                                "g1c1", "h7h8", "c1g1", "h8h7"}) {
+            const Move m = rep_pos.move_from_uci(uci);
+            CHECK(m != MOVE_NONE && rep_pos.is_legal(m));
+            rep_pos.make_move(m);
+        }
+        TranspositionTable tt_rep_guard(1);
+        SearchLimits rep_limits;
+        rep_limits.depth = 6;
+        std::atomic<bool> rep_stop{false};
+        const SearchResult rep_res = search(rep_pos, rep_limits, rep_stop, tt_rep_guard);
+        CHECK(rep_res.depth == 6);
+        CHECK(rep_res.score == 480);
+        CHECK(rep_res.best == rep_pos.move_from_uci("g1h1"));
+        CHECK(rep_res.nodes == 2983);
+        CHECK(rep_res.best != MOVE_NONE && rep_pos.is_legal(rep_res.best));
+    }
+
     // Aspiration (depth >= 5), LMR и PV: на depth 6 info-строки продолжаются,
     // PV легален, счёт ненулевой.
     {
@@ -914,6 +2349,53 @@ void test_search() {
             CHECK(walk.is_legal(m));
             walk.make_move(m);
         }
+    }
+
+    // Дискриминирующая регрессия aspiration: на этой позиции поиск с окном
+    // ±25 на глубине >= 5 даёт score=76/nodes=5960/fail-low>=1, а при
+    // полностью отключённом use_aspiration — score=76 (тот же!)/nodes=4757/
+    // fail-low=0 (проверено дифференциальной копией). Мутанта ловят точный
+    // nodes и диагностический счётчик, score здесь не дискриминирует.
+    // Стартовая позиция из блока выше такого различия не даёт.
+    {
+        Position asp2_pos;
+        CHECK(asp2_pos.set("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"));
+        TranspositionTable tt_asp2(1);
+        SearchLimits asp2_limits;
+        asp2_limits.depth = 6;
+        std::atomic<bool> asp2_stop{false};
+        const SearchResult asp2_res = search(asp2_pos, asp2_limits, asp2_stop, tt_asp2);
+        CHECK(asp2_res.depth == 6);
+        CHECK(asp2_res.score == 76);
+        CHECK(asp2_res.nodes == 5960);
+        CHECK(asp2_res.aspiration_fail_low >= 1);
+        CHECK(asp2_res.aspiration_fail_high == 0);
+    }
+
+    // Дискриминирующая регрессия aspiration fail-high: на этой позиции
+    // на глубине 6 первый поиск в окне 351±25 (prev_score глубины 5)
+    // выходит за score >= search_beta, нужен re-search, после которого
+    // score=363. Мутант, оставляющий только fail-low ветку, принимает
+    // границу окна: score=376/best=c2c3/nodes=18536/fail-high=0
+    // (проверено дифференциальной копией). Раньше эта позиция ловила
+    // мутанта уже на глубине 5, но после детерминизации порядка равных
+    // ходов на глубине 5 fail-high не возникает (score=351 в окне) —
+    // поэтому здесь глубина 6.
+    {
+        Position asp_fh_pos;
+        CHECK(asp_fh_pos.set("r1b1k2r/ppppqppp/2n5/4p3/2B1P3/5Q2/PPPP1PPP/RNB1K2R w KQkq - 4 7"));
+        TranspositionTable tt_asp_fh(1);
+        SearchLimits asp_fh_limits;
+        asp_fh_limits.depth = 6;
+        std::atomic<bool> asp_fh_stop{false};
+        const SearchResult asp_fh_res = search(asp_fh_pos, asp_fh_limits, asp_fh_stop, tt_asp_fh);
+        CHECK(asp_fh_res.depth == 6);
+        CHECK(asp_fh_res.score == 363);
+        CHECK(asp_fh_res.nodes == 26914);
+        CHECK(asp_fh_res.aspiration_fail_high >= 1);
+        CHECK(asp_fh_res.aspiration_fail_low == 0);
+        CHECK(asp_fh_res.best == asp_fh_pos.move_from_uci("b1c3"));
+        CHECK(asp_fh_res.best != MOVE_NONE && asp_fh_pos.is_legal(asp_fh_res.best));
     }
 }
 
@@ -1165,6 +2647,10 @@ int main(int argc, char** argv) {
         test_zobrist_and_undo();
         test_tt_and_null_move();
         test_move_parsing();
+        test_soft_gate();
+        test_lmr_reduction();
+        test_check_extension();
+        test_known_draw_pv();
         test_search();
         run_perft_cases(kQuickPerft, sizeof(kQuickPerft) / sizeof(kQuickPerft[0]));
         run_perft_cases(kFullPerft, sizeof(kFullPerft) / sizeof(kFullPerft[0]));
@@ -1176,6 +2662,10 @@ int main(int argc, char** argv) {
         test_zobrist_and_undo();
         test_tt_and_null_move();
         test_move_parsing();
+        test_soft_gate();
+        test_lmr_reduction();
+        test_check_extension();
+        test_known_draw_pv();
         test_search();
         run_perft_cases(kQuickPerft, sizeof(kQuickPerft) / sizeof(kQuickPerft[0]));
     }
