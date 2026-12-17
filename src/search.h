@@ -10,6 +10,11 @@
 
 namespace pike {
 
+// Явный предел глубины итераций поиска: глубина 50000/INT_MAX из UCI
+// зажимается сюда — переполнение ++depth и неограниченные итерации
+// невозможны (кап <= 128, history/depth*depth считаются в 64 битах).
+constexpr int kMaxSearchDepth = 128;
+
 struct SearchLimits {
     int depth = 0;            // 0 — выбрать по времени/по умолчанию
     long long movetime = -1;  // мс, -1 — без ограничения; жёсткий дедлайн без soft-гейта
@@ -17,6 +22,7 @@ struct SearchLimits {
     long long hard_time = -1; // жёсткий предел TM, мс; проверяется в поиске
     long long nodes = 0;      // 0 — без ограничения
     bool infinite = false;
+    std::vector<Move> searchmoves; // пусто — без ограничения корневых ходов
 };
 
 struct SearchInfo {
@@ -32,12 +38,57 @@ struct SearchResult {
     int score = 0;
     int depth = 0;
     std::uint64_t nodes = 0;
+    // Диагностика регрессий NMP: узлы после null-хода, где условия null move
+    // были выполнены, но второй null подряд запрещён (allow_null=false).
+    // При разрешённом двойном null счётчик остаётся нулевым.
+    int blocked_double_nulls = 0;
+    // Диагностика aspiration на корне: число re-search после fail-low /
+    // fail-high выхода из окна ±25 на глубине >= 5.
+    int aspiration_fail_low = 0;
+    int aspiration_fail_high = 0;
 };
 
 using SearchInfoCallback = std::function<void(const SearchInfo&)>;
 
+// Тестовый шов времени поиска: возвращает прошедшие миллисекунды с начала
+// поиска. Пустой колбэк (прод по умолчанию) — реальные steady_clock.
+// Фейковые часы в тестах двигают время детерминированно из on_info,
+// без sleep и зависимости от планировщика.
+using SearchElapsedCallback = std::function<long long()>;
+
+struct TimeBudget {
+    long long soft_ms;
+    long long hard_ms;
+};
+
+// Чистый расчёт бюджета времени (насыщение 24 ч, см. реализацию).
+// remaining_ms < 0 -> {-1, -1} (нет данных о часах).
+TimeBudget compute_time_budget(long long remaining_ms, long long increment_ms, int movestogo);
+
+// Soft-гейт между итерациями поиска: новую итерацию не начинаем, если
+// прошло строго больше половины soft-бюджета. Исключение — нестабильная
+// прошлая итерация (unstable_last): тогда поиск идёт дальше, до hard.
+// soft_ms < 0 — soft-гейт отключён. Чистая функция — тестируется truth table.
+bool should_stop_for_soft_budget(long long elapsed_ms, long long soft_ms,
+                                 bool unstable_last) noexcept;
+
+// Решение о старте очередной итерации в run(): первая итерация (depth<=1)
+// стартует всегда, дальше действует soft-гейт выше. Чистая функция.
+bool should_start_next_iteration(int depth, long long elapsed_ms, long long soft_ms,
+                                 bool unstable_last) noexcept;
+
+// Редукция LMR для тихого хода: 1 + int(ln(depth) * ln(legal) / 2) по
+// целочисленной Q16-таблице логарифмов (search.cpp), с зажимом индексов
+// таблицы в [0, 256] и итоговой редукции в [0, depth-2]. Чистая функция.
+int lmr_reduction(int depth, int legal);
+
+// Check extension: углубление узла в шахе. Разрешено при depth < 64 и
+// ply < 2*root_depth (глубина текущей итерации). Чистая функция.
+bool check_extension_allowed(int depth, int ply, int root_depth) noexcept;
+
 // Поиск работает с копией позиции. stop читается из другого потока.
 SearchResult search(Position pos, const SearchLimits& limits, const std::atomic<bool>& stop,
-                    TranspositionTable& tt, const SearchInfoCallback& on_info = {});
+                    TranspositionTable& tt, const SearchInfoCallback& on_info = {},
+                    const SearchElapsedCallback& elapsed_ms_fn = {});
 
 } // namespace pike

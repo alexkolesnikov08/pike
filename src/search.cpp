@@ -5,7 +5,8 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <unordered_map>
 #include <utility>
 
@@ -16,6 +17,36 @@ namespace {
 constexpr int INF = 32000;
 constexpr int MATE = 31000;
 constexpr int MAX_PLY = 128;
+
+// ln(n) * 65536, округлённо, для n = 0..256 (0 при n <= 1). Целочисленная
+// таблица вместо логарифма из libm в LMR: результат не зависит от libm
+// (libc++/libstdc++ на macOS/CI). Проверка скриптом: для всех
+// depth 3..128 и legal 2..256 формула ниже даёт те же reduction, что
+// старая double-формула 1 + int(ln(depth) * ln(legal) / 2).
+constexpr std::int32_t kLnQ16[257] = {
+    0,      0,      45426,  71999,  90852,  105476, 117425, 127527, 136278, 143997, 150902, 157148,
+    162851, 168097, 172953, 177475, 181704, 185677, 189423, 192967, 196328, 199526, 202575, 205488,
+    208277, 210952, 213523, 215996, 218379, 220679, 222901, 225050, 227130, 229147, 231104, 233003,
+    234849, 236645, 238393, 240095, 241754, 243373, 244952, 246494, 248001, 249473, 250914, 252323,
+    253703, 255054, 256378, 257676, 258949, 260197, 261422, 262625, 263805, 264965, 266105, 267225,
+    268327, 269410, 270476, 271524, 272557, 273573, 274573, 275559, 276530, 277486, 278429, 279359,
+    280276, 281180, 282071, 282951, 283819, 284676, 285521, 286356, 287180, 287995, 288799, 289593,
+    290378, 291154, 291920, 292678, 293427, 294167, 294900, 295624, 296340, 297048, 297749, 298443,
+    299129, 299808, 300480, 301146, 301804, 302457, 303102, 303742, 304375, 305002, 305623, 306239,
+    306848, 307452, 308051, 308644, 309232, 309814, 310392, 310964, 311531, 312094, 312652, 313205,
+    313753, 314297, 314836, 315371, 315902, 316428, 316951, 317469, 317983, 318493, 318999, 319501,
+    319999, 320494, 320985, 321472, 321956, 322436, 322912, 323386, 323855, 324322, 324785, 325245,
+    325702, 326155, 326606, 327053, 327497, 327939, 328377, 328812, 329245, 329675, 330102, 330526,
+    330947, 331366, 331782, 332196, 332607, 333015, 333421, 333824, 334225, 334623, 335019, 335413,
+    335804, 336193, 336580, 336964, 337346, 337726, 338104, 338479, 338853, 339224, 339593, 339961,
+    340326, 340689, 341050, 341409, 341766, 342121, 342475, 342826, 343175, 343523, 343869, 344213,
+    344555, 344896, 345234, 345571, 345907, 346240, 346572, 346902, 347231, 347557, 347883, 348206,
+    348528, 348849, 349168, 349485, 349801, 350115, 350428, 350739, 351049, 351358, 351665, 351970,
+    352274, 352577, 352878, 353178, 353477, 353774, 354070, 354364, 354658, 354950, 355240, 355530,
+    355818, 356104, 356390, 356674, 356957, 357239, 357520, 357799, 358078, 358355, 358631, 358906,
+    359179, 359452, 359723, 359993, 360262, 360530, 360797, 361063, 361328, 361592, 361854, 362116,
+    362377, 362636, 362895, 363152, 363409,
+};
 
 using Clock = std::chrono::steady_clock;
 
@@ -53,18 +84,15 @@ Key mix_key(Key x) {
 class Searcher {
   public:
     Searcher(Position pos, const SearchLimits& limits, const std::atomic<bool>& stop,
-             TranspositionTable& tt, const SearchInfoCallback& on_info)
-        : pos_(std::move(pos)), limits_(limits), external_stop_(stop), tt_(tt), on_info_(on_info) {
+             TranspositionTable& tt, const SearchInfoCallback& on_info,
+             const SearchElapsedCallback& elapsed_ms_fn = {})
+        : pos_(std::move(pos)), limits_(limits), external_stop_(stop), tt_(tt), on_info_(on_info),
+          elapsed_fn_(elapsed_ms_fn) {
         constexpr long long kMaxTimeoutMs = 24LL * 60 * 60 * 1000; // сатурация 24 ч
         const auto clamp_ms = [&](long long value) {
             return value < 0 ? value : std::min(value, kMaxTimeoutMs);
         };
-        if (limits_.infinite) {
-            // go infinite: явные movetime/soft/hard игнорируются, поиск
-            // ограничивает только внешний stop.
-            soft_ms_ = -1;
-            hard_ms_ = -1;
-        } else if (limits_.movetime >= 0) {
+        if (limits_.movetime >= 0) {
             // Явный movetime: soft-гейт не нужен, работаем до hard=movetime.
             soft_ms_ = -1;
             hard_ms_ = clamp_ms(limits_.movetime);
@@ -104,17 +132,74 @@ class Searcher {
 
     SearchResult run() {
         start_ = Clock::now();
-        const int max_depth =
-            limits_.infinite
-                ? 64
-                : (limits_.depth > 0 ? limits_.depth
-                                     : (limits_.movetime >= 0 || limits_.soft_time >= 0 ||
-                                                limits_.hard_time >= 0 || limits_.nodes > 0
-                                            ? 64
-                                            : 6));
-        const Move fallback = first_legal_move();
+        // Явный depth действует и в комбинации с infinite; без него infinite
+        // по-прежнему означает полный поиск до внешнего stop.
+        int max_depth =
+            limits_.depth > 0
+                ? limits_.depth
+                : (limits_.infinite ? 64
+                                    : (limits_.movetime >= 0 || limits_.soft_time >= 0 ||
+                                               limits_.hard_time >= 0 || limits_.nodes > 0
+                                           ? 64
+                                           : 6));
+        // Явный предел глубины итераций: входы 50000/INT_MAX (go depth
+        // 2147483647) зажимаются до kMaxSearchDepth. Инкремент ++depth в
+        // заголовке цикла переполниться не может, итераций не больше 128.
+        max_depth = std::min(max_depth, kMaxSearchDepth);
+        const RootMoves root_moves = first_legal_moves();
+        const Move fallback = root_moves.first;
+        // Терминальный корень (мат/пат) и известная корневая ничья глубже
+        // не ищутся: negamax на каждой глубине вернул бы тот же результат.
+        // В infinite это особенно важно — выход по мату ниже отключён, а
+        // UCI-обёртка после возврата поиска сама ждёт внешний stop.
+        // Мат приоритетнее ничьей: заматованный корень при draw_kind —
+        // мат, а не ничья (его и так ловит root_terminal, score выставит
+        // negamax/resolve_draw).
+        // Терминальность корня — по фактическим легальным ходам позиции
+        // (без фильтра searchmoves): при непустом searchmoves без единого
+        // разрешённого легального хода fallback пуст, но позиция не
+        // терминальна, и мат выдумывать нельзя. has_legal_move работает
+        // через make/unmake напрямую и не трогает repetition_counts_.
+        const bool actual_has_legal = has_legal_move();
+        const bool root_terminal = !actual_has_legal;
+        const bool root_mated = root_terminal && pos_.in_check();
+        const bool root_known_draw = !root_mated && draw_kind(0) != DrawKind::None;
+        // Нет разрешённых ходов при непустой позиции: одна итерация
+        // (negamax на корне вернёт нейтральный 0), без flood по глубинам.
+        const bool root_no_allowed = fallback == MOVE_NONE && actual_has_legal;
+        const bool root_single_iteration = root_terminal || root_known_draw || root_no_allowed;
+        if (root_single_iteration) {
+            max_depth = std::min(max_depth, 1);
+        }
         SearchResult result;
         result.best = fallback;
+
+        // Shortcut одиночного хода (CONCEPT.md): ровно один легальный
+        // корневой ход (с учётом searchmoves) играет сразу, без
+        // итеративного поиска — иначе go movetime 3000 на такой позиции
+        // тратил бы все 3 с. Терминальные корни (0 ходов) сюда не
+        // попадают по count==1; известные ничейные корни с одним ходом
+        // попадают на общих основаниях (score 0 для ничьей корректен).
+        // nodes=0 — явный индикатор shortcut; depth=1 вместе с одной
+        // info-строкой (pv из этого хода) сохраняет формат UCI-вывода.
+        // Если поиск уже остановлен снаружи (подавление ponder командами
+        // position/ucinewgame/setoption/perft/quit ставит stop_), info
+        // не эмитим: вызывающая обёртка сама решает про bestmove.
+        if (root_moves.count == 1) {
+            result.score = 0;
+            result.depth = 1;
+            result.nodes = 0;
+            if (on_info_ && !check_limits()) {
+                SearchInfo info;
+                info.depth = 1;
+                info.score = 0;
+                info.nodes = 0;
+                info.time_ms = static_cast<int>(elapsed_ms());
+                info.pv.push_back(fallback);
+                on_info_(info);
+            }
+            return result;
+        }
 
         int prev_score = 0;
         for (int depth = 1; depth <= max_depth; ++depth) {
@@ -124,11 +209,8 @@ class Searcher {
             // Новую итерацию не начинаем, если прошло больше 50% soft.
             // Если прошлая итерация была нестабильной (fail-low на корне или
             // смена лучшего хода), следующий шаг идёт до hard.
-            if (depth > 1 && soft_ms_ >= 0 && !unstable_last_) {
-                const long long elapsed = elapsed_ms();
-                if (elapsed > soft_ms_ / 2) {
-                    break;
-                }
+            if (!should_start_next_iteration(depth, elapsed_ms(), soft_ms_, unstable_last_)) {
+                break;
             }
 
             root_depth_ = depth;
@@ -141,7 +223,7 @@ class Searcher {
 
             while (true) {
                 bool root_rep = false;
-                score = negamax(depth, search_alpha, search_beta, 0, root_rep);
+                score = negamax(depth, search_alpha, search_beta, 0, root_rep, true);
                 if (stopped_) {
                     break;
                 }
@@ -152,6 +234,9 @@ class Searcher {
                     (score >= search_beta && search_beta < INF)) {
                     if (score <= search_alpha) {
                         root_fail_low = true;
+                        ++aspiration_fail_low_;
+                    } else {
+                        ++aspiration_fail_high_;
                     }
                     if (std::abs(score) > MATE - MAX_PLY) {
                         search_alpha = -INF;
@@ -189,21 +274,38 @@ class Searcher {
                 info.depth = depth;
                 info.score = score;
                 info.nodes = nodes_;
-                info.time_ms = static_cast<int>(
-                    std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start_)
-                        .count());
+                info.time_ms = static_cast<int>(elapsed_ms());
                 for (int i = 0; i < pv_length_[0]; ++i) {
                     info.pv.push_back(pv_table_[0][i]);
+                }
+                // Пустой PV при непустом best: известная ничейная корневая
+                // позиция (rule50>=100, недостаточный материал и т.п.) —
+                // negamax возвращает 0 до заполнения PV, best остаётся
+                // fallback/предыдущий лучший ход. Инвариант pv[0]==bestmove
+                // требует показать этот ход в info; терминальный корень и
+                // root_no_allowed сюда не попадают (best == MOVE_NONE),
+                // а searchmoves учитывает root_move_allowed.
+                if (info.pv.empty() && result.best != MOVE_NONE && root_move_allowed(result.best)) {
+                    Position root_copy = pos_;
+                    if (root_copy.is_legal(result.best)) {
+                        info.pv.push_back(result.best);
+                    }
                 }
                 on_info_(info);
             }
 
+            if (root_single_iteration) {
+                break;
+            }
             if (!limits_.infinite && std::abs(score) > MATE - MAX_PLY) {
                 break;
             }
         }
 
         result.nodes = nodes_;
+        result.blocked_double_nulls = blocked_double_nulls_;
+        result.aspiration_fail_low = aspiration_fail_low_;
+        result.aspiration_fail_high = aspiration_fail_high_;
         return result;
     }
 
@@ -211,6 +313,9 @@ class Searcher {
     enum class DrawKind { None, Repetition, Fifty, Material };
 
     long long elapsed_ms() const {
+        if (elapsed_fn_) {
+            return elapsed_fn_();
+        }
         return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start_).count();
     }
 
@@ -262,8 +367,14 @@ class Searcher {
         if (minors <= 1) {
             return true;
         }
-        // K+B против K+B с одноцветными слонами.
-        if (knights == 0 && popcount(bishops) == 2) {
+        // Только слоны (без коней, пешек и тяжёлых фигур — гард выше):
+        // если все слоны стоят на клетках одного цвета (один цветовой
+        // комплекс), мат недостижим — недостаточный материал при любом
+        // числе слонов >= 1 (minors <= 1 выше покрывает 0/1 слонов).
+        // K+B vs K+B одноцветные и три+ одноцветных слона — ничья;
+        // слоны разных цветов (и любая позиция с конями, напр. KNN vs K)
+        // ничьей не договорены.
+        if (knights == 0 && bishops != 0) {
             Square first = NO_SQUARE;
             Bitboard bb = bishops;
             bool same_color = true;
@@ -322,7 +433,50 @@ class Searcher {
         return (pos_.pieces(c) & ~pos_.pieces(c, KING) & ~pos_.pieces(c, PAWN)) != 0;
     }
 
-    Move first_legal_move() {
+    bool root_move_allowed(Move m) const {
+        if (limits_.searchmoves.empty()) {
+            return true;
+        }
+        return std::find(limits_.searchmoves.begin(), limits_.searchmoves.end(), m) !=
+               limits_.searchmoves.end();
+    }
+
+    // Первый легальный корневой ход и счётчик легальных ходов с
+    // насыщением на 2: для shortcut достаточно различать 0/1/2+.
+    struct RootMoves {
+        Move first = MOVE_NONE;
+        int count = 0; // 0, 1 или 2 (2 означает «2 или больше»)
+    };
+
+    RootMoves first_legal_moves() {
+        RootMoves result;
+        if (!limits_.searchmoves.empty()) {
+            for (const Move m : limits_.searchmoves) {
+                if (m == MOVE_NONE) {
+                    continue;
+                }
+                // Дубли разрешённого хода не считаются отдельными ходами.
+                // Проверяем по уже найденному единственному: второй
+                // различный легальный ход насыщает счётчик.
+                if (result.count == 1 && m == result.first) {
+                    continue;
+                }
+                // Полная легальность на копии: mover_king_safe после do_move
+                // не проверяет рокировку (шах, битые транзитное поле/пункт
+                // назначения), а is_legal не const и работает через
+                // make/unmake — на копии основной pos_/история не мутируются.
+                Position copy = pos_;
+                if (copy.is_legal(m)) {
+                    if (result.first == MOVE_NONE) {
+                        result.first = m;
+                    }
+                    if (++result.count >= 2) {
+                        return result;
+                    }
+                }
+            }
+            return result;
+        }
         MoveList list;
         generate_pseudo_legal(pos_, list);
         for (int i = 0; i < list.size; ++i) {
@@ -331,10 +485,15 @@ class Searcher {
             const bool legal = mover_king_safe();
             undo_move(m);
             if (legal) {
-                return m;
+                if (result.first == MOVE_NONE) {
+                    result.first = m;
+                }
+                if (++result.count >= 2) {
+                    return result;
+                }
             }
         }
-        return MOVE_NONE;
+        return result;
     }
 
     // Не меняет repetition_counts_/rep_context_: используется в т.ч. для
@@ -367,7 +526,14 @@ class Searcher {
             stopped_ = true;
             return true;
         }
-        if (deadline_ != Clock::time_point::max() && Clock::now() >= deadline_) {
+        if (elapsed_fn_) {
+            // Фейковые часы: дедлайн сравниваем с тем же elapsed, что и
+            // soft-гейт, а не с реальным wall-clock.
+            if (hard_ms_ >= 0 && elapsed_ms() >= hard_ms_) {
+                stopped_ = true;
+                return true;
+            }
+        } else if (deadline_ != Clock::time_point::max() && Clock::now() >= deadline_) {
             stopped_ = true;
             return true;
         }
@@ -378,8 +544,7 @@ class Searcher {
         if (stopped_) {
             return true;
         }
-        if (!limits_.infinite && limits_.nodes > 0 &&
-            nodes_ >= static_cast<std::uint64_t>(limits_.nodes)) {
+        if (limits_.nodes > 0 && nodes_ >= static_cast<std::uint64_t>(limits_.nodes)) {
             stopped_ = true;
             return true;
         }
@@ -417,13 +582,36 @@ class Searcher {
     }
 
     void order_moves(MoveList& list, Move tt_move, int ply) {
+        // Полный порядок: сначала move_score по убыванию, при равенстве —
+        // сам Move по возрастанию (Move — uint16_t). Лексикографическая
+        // пара (score, move) с обращённым первым полем — strict weak
+        // ordering (без tie-break порядок равных зависел от алгоритма
+        // sort в конкретной стандартной библиотеке, и node-counts
+        // расходились между libc++/libstdc++).
         std::sort(list.moves, list.moves + list.size, [this, tt_move, ply](Move a, Move b) {
-            return move_score(a, tt_move, ply) > move_score(b, tt_move, ply);
+            const int score_a = move_score(a, tt_move, ply);
+            const int score_b = move_score(b, tt_move, ply);
+            if (score_a != score_b) {
+                return score_a > score_b;
+            }
+            return a < b;
         });
     }
 
-    int qsearch(int alpha, int beta, int ply, bool& rep_dependent) {
+    int qsearch(int alpha, int beta, int ply, bool& rep_dependent, bool already_counted = false) {
         rep_dependent = false;
+        // Узел считается до draw/terminal/MAX_PLY-выходов, иначе корневая
+        // ничья обходила бы лимит узлов. already_counted — узел уже посчитан
+        // вызвавшим negamax (горизонтная делегированная ветка).
+        if (!already_counted) {
+            if (node_limit_before_increment()) {
+                return 0;
+            }
+            ++nodes_;
+            if ((nodes_ & 1023U) == 0 && check_limits()) {
+                return 0;
+            }
+        }
         if (ply >= MAX_PLY - 1) {
             if (ply < MAX_PLY) {
                 pv_length_[ply] = ply;
@@ -444,14 +632,6 @@ class Searcher {
         int draw_value = 0;
         if (resolve_draw(draw_kind(ply), ply, rep_dependent, draw_value)) {
             return draw_value;
-        }
-
-        if (node_limit_before_increment()) {
-            return 0;
-        }
-        ++nodes_;
-        if ((nodes_ & 1023U) == 0 && check_limits()) {
-            return 0;
         }
 
         const bool in_check = pos_.in_check();
@@ -510,8 +690,18 @@ class Searcher {
         return alpha;
     }
 
-    int negamax(int depth, int alpha, int beta, int ply, bool& rep_dependent) {
+    int negamax(int depth, int alpha, int beta, int ply, bool& rep_dependent, bool allow_null) {
         rep_dependent = false;
+        // Узел считается до draw/terminal/MAX_PLY-выходов, иначе корневая
+        // ничья обходила бы лимит узлов. Горизонтная ветка depth<=0 ниже
+        // делегирует в qsearch с already_counted=true — без второго инкремента.
+        if (node_limit_before_increment()) {
+            return 0;
+        }
+        ++nodes_;
+        if ((nodes_ & 1023U) == 0 && check_limits()) {
+            return 0;
+        }
 
         if (ply >= MAX_PLY - 1) {
             if (ply < MAX_PLY) {
@@ -539,23 +729,15 @@ class Searcher {
         bool horizon_evasion = false;
         if (depth <= 0) {
             if (!in_check) {
-                return qsearch(alpha, beta, ply, rep_dependent);
+                return qsearch(alpha, beta, ply, rep_dependent, true);
             }
             depth = 1; // в шахе ищем все ответы, а не только взятия
             horizon_evasion = true;
         }
         // Check extension +1, только для узлов с глубиной >= 1 и в пределах
         // разумной глубины дерева; горизонтный шах уже получил depth=1.
-        if (in_check && !horizon_evasion && depth < 64 && ply < 2 * root_depth_) {
+        if (in_check && !horizon_evasion && check_extension_allowed(depth, ply, root_depth_)) {
             ++depth;
-        }
-
-        if (node_limit_before_increment()) {
-            return 0;
-        }
-        ++nodes_;
-        if ((nodes_ & 1023U) == 0 && check_limits()) {
-            return 0;
         }
 
         const Key key = pos_.key();
@@ -593,13 +775,24 @@ class Searcher {
         // Null move pruning: R=2, d>=3, не в шахе, есть не пешечный материал,
         // вдали от 50-ходовой ничьей и только если есть хотя бы один легальный
         // ход (иначе пат можно было бы отсечь ненулевой оценкой).
-        if (!in_check && ply > 0 && depth >= 3 && beta < MATE - MAX_PLY && pos_.rule50() < 90 &&
-            has_non_pawn_material(pos_.side_to_move()) && get_static_eval() >= beta) {
+        // Инвариант: не более одного null подряд — узел после do_null()
+        // получает allow_null=false; его настоящие дочерние узлы снова
+        // получают true, т.к. между null-ходами был реальный ход.
+        if (allow_null && !in_check && ply > 0 && depth >= 3 && beta < MATE - MAX_PLY &&
+            pos_.rule50() < 90 && has_non_pawn_material(pos_.side_to_move()) &&
+            get_static_eval() >= beta) {
             if (!has_legal_move()) {
                 return 0;
             }
             constexpr int kNullReduction = 2;
             do_null();
+            // Если соперник после null-хода остался без легальных ходов и
+            // не под шахом (пат после null-хода), дочерний negamax вернёт
+            // 0 с rep_dependent=false; при beta<=0 это ложно выглядело бы
+            // как NMP-cutoff, хотя реальные ходы могут быть хуже 0.
+            // Такой null-поиск не применяем: откатываем null и идём в
+            // обычный поиск реальных ходов ниже.
+            const bool opponent_has_move = has_legal_move();
             // null_rep включает зависимость от повторения, 50-ходового правила
             // и недостаточного материала: null-ход увеличивает rule50, поэтому
             // null-поиск может сам дойти до rule50 >= 100 и вернуть 0. Такой
@@ -607,15 +800,30 @@ class Searcher {
             // (в resolve_draw), а не грубый гард по глубине, чтобы не отключать
             // обычный NMP вдали от rule50.
             bool null_rep = false;
-            const int null_score =
-                -negamax(depth - 1 - kNullReduction, -beta, -beta + 1, ply + 1, null_rep);
+            int null_score = -INF;
+            if (opponent_has_move) {
+                null_score = -negamax(depth - 1 - kNullReduction, -beta, -beta + 1, ply + 1,
+                                      null_rep, false);
+            }
             undo_null();
             if (stopped_) {
                 return 0;
             }
-            if (!null_rep && null_score >= beta && null_score < MATE - MAX_PLY) {
+            if (opponent_has_move && !null_rep && null_score >= beta &&
+                null_score < MATE - MAX_PLY) {
                 return null_score;
             }
+        } else if (!allow_null && !in_check && ply > 0 && depth >= 3 && beta < MATE - MAX_PLY &&
+                   pos_.rule50() < 90 && has_non_pawn_material(pos_.side_to_move()) &&
+                   get_static_eval() >= beta && has_legal_move()) {
+            // Диагностика: условия NMP выполнены на узле сразу после
+            // null-хода, но второй null подряд запрещён инвариантом выше.
+            // has_legal_move() — как в обычной NMP-ветке выше: при
+            // отсутствии легальных ходов (пат) счётчик не увеличиваем.
+            // Сейчас единственный вызов с allow_null=false идёт после
+            // проверки opponent_has_move, так что этот гард защитный.
+            // Поведение поиска здесь не меняется (дальше идут реальные ходы).
+            ++blocked_double_nulls_;
         }
 
         // Futility только на не-PV узлах; перед пропуском тихого хода
@@ -639,6 +847,10 @@ class Searcher {
 
         for (int i = 0; i < list.size; ++i) {
             const Move m = list.moves[i];
+            // searchmoves ограничивает только корень, до do_move.
+            if (ply == 0 && !root_move_allowed(m)) {
+                continue;
+            }
             const bool quiet = !is_capture_or_promotion(pos_, m);
             do_move(m);
             if (!mover_king_safe()) {
@@ -669,16 +881,14 @@ class Searcher {
             int new_depth = depth - 1;
             int reduction = 0;
             if (quiet && depth >= 3 && legal > 1 && !in_check && !gives_check) {
-                reduction = 1 + static_cast<int>(std::log(static_cast<double>(depth)) *
-                                                 std::log(static_cast<double>(legal)) / 2.0);
-                reduction = std::min(reduction, std::max(0, depth - 2));
+                reduction = lmr_reduction(depth, legal);
                 new_depth -= reduction;
             }
 
             int score = 0;
             if (first_legal) {
                 bool child_rep = false;
-                score = -negamax(new_depth, -beta, -alpha, ply + 1, child_rep);
+                score = -negamax(new_depth, -beta, -alpha, ply + 1, child_rep, true);
                 if (stopped_) {
                     undo_move(m);
                     return 0;
@@ -687,7 +897,7 @@ class Searcher {
                 first_legal = false;
             } else {
                 bool child_rep = false;
-                score = -negamax(new_depth, -alpha - 1, -alpha, ply + 1, child_rep);
+                score = -negamax(new_depth, -alpha - 1, -alpha, ply + 1, child_rep, true);
                 if (stopped_) {
                     undo_move(m);
                     return 0;
@@ -695,7 +905,7 @@ class Searcher {
                 rep_dependent = rep_dependent || child_rep;
                 if (reduction > 0 && score > alpha) {
                     child_rep = false;
-                    score = -negamax(depth - 1, -alpha - 1, -alpha, ply + 1, child_rep);
+                    score = -negamax(depth - 1, -alpha - 1, -alpha, ply + 1, child_rep, true);
                     if (stopped_) {
                         undo_move(m);
                         return 0;
@@ -704,7 +914,7 @@ class Searcher {
                 }
                 if (score > alpha && score < beta) {
                     child_rep = false;
-                    score = -negamax(depth - 1, -beta, -alpha, ply + 1, child_rep);
+                    score = -negamax(depth - 1, -beta, -alpha, ply + 1, child_rep, true);
                     if (stopped_) {
                         undo_move(m);
                         return 0;
@@ -735,13 +945,25 @@ class Searcher {
                         killers_[0][ply] = m;
                     }
                     int& hist = history_[int(pos_.side_to_move())][from_sq(m)][to_sq(m)];
-                    hist = std::min(hist + depth * depth, 500'000);
+                    // depth >= 1 в этом месте, но при неограниченной глубине
+                    // depth*depth переполняет int: считаем в 64 битах и
+                    // насыщаем на том же потолке 500'000.
+                    const long long next =
+                        static_cast<long long>(hist) + static_cast<long long>(depth) * depth;
+                    hist = static_cast<int>(std::min<long long>(next, 500'000));
                 }
                 break;
             }
         }
 
         if (legal == 0) {
+            // Корень с непустым searchmoves без единого разрешённого
+            // легального хода: если в позиции реальные легальные ходы
+            // есть, это не мат/пат — нейтральный 0. Фактически
+            // терминальный корень (мат/пат) — как раньше.
+            if (ply == 0 && !limits_.searchmoves.empty() && has_legal_move()) {
+                return 0;
+            }
             return in_check ? -MATE + ply : 0;
         }
         if (best == -INF && !futility_pruned) {
@@ -757,7 +979,10 @@ class Searcher {
             return std::max(best, upper);
         }
 
-        if (!rep_dependent) {
+        // Корневая запись при searchmoves хранит оценку подмножества ходов;
+        // на не-корневом узле (ply > 0, где TT-cutoff и работает) она
+        // загрязнила бы TT. Поддерево (ply > 0) сохранять можно.
+        if (!rep_dependent && !(ply == 0 && !limits_.searchmoves.empty())) {
             const int flag =
                 best <= original_alpha ? TT_UPPER : (best >= beta ? TT_LOWER : TT_EXACT);
             tt_.store(key, rep_context_, depth, score_to_tt(best, ply), flag, best_move,
@@ -791,12 +1016,16 @@ class Searcher {
     const std::atomic<bool>& external_stop_;
     TranspositionTable& tt_;
     const SearchInfoCallback& on_info_;
+    SearchElapsedCallback elapsed_fn_;
     Clock::time_point start_ = Clock::now();
     Clock::time_point deadline_ = Clock::time_point::max();
     long long soft_ms_ = -1;
     long long hard_ms_ = -1;
     int root_depth_ = 1;
     std::uint64_t nodes_ = 0;
+    int blocked_double_nulls_ = 0;
+    int aspiration_fail_low_ = 0;
+    int aspiration_fail_high_ = 0;
     bool stopped_ = false;
     bool unstable_last_ = false;
     Key rep_context_ = 0;
@@ -811,9 +1040,76 @@ class Searcher {
 } // namespace
 
 SearchResult search(Position pos, const SearchLimits& limits, const std::atomic<bool>& stop,
-                    TranspositionTable& tt, const SearchInfoCallback& on_info) {
-    Searcher searcher(std::move(pos), limits, stop, tt, on_info);
+                    TranspositionTable& tt, const SearchInfoCallback& on_info,
+                    const SearchElapsedCallback& elapsed_ms_fn) {
+    Searcher searcher(std::move(pos), limits, stop, tt, on_info, elapsed_ms_fn);
     return searcher.run();
+}
+
+bool should_stop_for_soft_budget(long long elapsed_ms, long long soft_ms,
+                                 bool unstable_last) noexcept {
+    return soft_ms >= 0 && !unstable_last && elapsed_ms > soft_ms / 2;
+}
+
+bool should_start_next_iteration(int depth, long long elapsed_ms, long long soft_ms,
+                                 bool unstable_last) noexcept {
+    return depth <= 1 || !should_stop_for_soft_budget(elapsed_ms, soft_ms, unstable_last);
+}
+
+int lmr_reduction(int depth, int legal) {
+    // depth < 3: кап depth-2 неположителен, редукция всегда 0. Ранний
+    // выход до любого depth-2: при depth == INT_MIN вычитание переполнило
+    // бы int (UB, ловится UBSan на прямом вызове хелпера).
+    if (depth < 3) {
+        return 0;
+    }
+    // Детерминированный аналог 1 + int(ln(depth)*ln(legal)/2):
+    // (lnQ16(d)/2^16)*(lnQ16(l)/2^16)/2 = произведение >> 33.
+    // Оба сомножителя неотрицательны, сдвиг = усечение int().
+    // depth <= kMaxSearchDepth (128) по построению; legal ограничен
+    // числом ходов, но оба индекса зажимаем в таблицу. legal < 2 даёт
+    // ln == 0 по таблице, сырая редукция 1 (прежнее поведение для краёв).
+    const std::int64_t ln_depth = kLnQ16[std::clamp(depth, 0, 256)];
+    const std::int64_t ln_legal = kLnQ16[std::clamp(legal, 0, 256)];
+    int reduction = 1 + static_cast<int>((ln_depth * ln_legal) >> 33);
+    // depth >= 3 здесь, но вычитание всё равно в 64 битах: кап не overflow-ит
+    // ни при каких depth/legal.
+    const long long cap = static_cast<long long>(depth) - 2;
+    reduction = static_cast<int>(std::min(static_cast<long long>(reduction), cap));
+    return reduction;
+}
+
+bool check_extension_allowed(int depth, int ply, int root_depth) noexcept {
+    return depth < 64 && static_cast<long long>(ply) < 2LL * static_cast<long long>(root_depth);
+}
+
+TimeBudget compute_time_budget(long long remaining_ms, long long increment_ms, int movestogo) {
+    if (remaining_ms < 0) {
+        return {-1, -1};
+    }
+    constexpr long long kMaxClock = 24LL * 60 * 60 * 1000; // сатурация 24 ч
+    constexpr long long kMoveOverhead = 30;
+    constexpr long long kMinThink = 20;
+    const long long remaining = std::min(std::max(remaining_ms, 0LL), kMaxClock);
+    const long long increment = std::clamp(increment_ms, 0LL, kMaxClock);
+    const long long usable = std::max(0LL, remaining - kMoveOverhead);
+    const int div = movestogo > 0 ? std::max(1, movestogo) : 20;
+    const long long base = std::min(usable / div + increment / 2, kMaxClock);
+    const long long hard_cap = (81 * usable) / 100;
+    // Минимум kMinThink действует и при base==0 (большой movestogo):
+    // hard поднимается до kMinThink, но не выше hard-cap.
+    long long hard = std::min(std::max(3 * base, kMinThink), hard_cap);
+    long long soft = base;
+    if (hard < soft) {
+        soft = hard;
+    }
+    if (usable <= 2) {
+        soft = 0;
+        hard = 0;
+    } else if (soft < kMinThink) {
+        soft = std::min(hard, kMinThink);
+    }
+    return {std::max(0LL, soft), std::max(0LL, hard)};
 }
 
 } // namespace pike
