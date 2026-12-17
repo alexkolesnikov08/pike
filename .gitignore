@@ -26,6 +26,7 @@ __pycache__/
 # Шахматные артефакты
 *.pgn
 *.epd
+!tests/data/sts_smoke.epd
 *.bin
 *.nnue
 *.pt
@@ -44,3 +45,6 @@ vendor/
 # Локальный стенд P1 (движки, книги, двоичные файлы)
 bench/
 config.json
+
+# Локальные артефакты
+weights.txt
