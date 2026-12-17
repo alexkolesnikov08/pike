@@ -81,6 +81,7 @@ printf 'uci\nisready\nposition startpos\ngo movetime 100\nquit\n' | ./build/pike
 
 - `src/` — ядро и UCI.
 - `tests/` — unit/perft, дымовой UCI-тест и тесты измерительного протокола.
+- `training/` — правила и спецификация ML-экспериментов (P4+), отдельный Python-проект; сейчас только документы.
 - `tools/referee.py` — судья случайных партий.
 - `tools/measure.py`, `tools/validate_bench.py`, `tools/ladder.py`, `tools/tactics.py` — A/B, SPRT, калибровка стенда, `ladder-v1` и STS v6 guardrail.
 - `.github/workflows/ci.yml` — сборка, тесты, ASan/UBSan, clang-format.
@@ -91,6 +92,7 @@ printf 'uci\nisready\nposition startpos\ngo movetime 100\nquit\n' | ./build/pike
 - [ROADMAP.md](ROADMAP.md) — фазы P0–P6 и гейты.
 - [METRICS.md](METRICS.md) — метрики и протоколы.
 - [COOKBOOKS.md](COOKBOOKS.md) — отложенные кукбуки.
+- [training/README.md](training/README.md) — правила ML-экспериментов; [training/SPEC.md](training/SPEC.md) — форматы манифеста, реестра артефактов и контракта сети.
 - [CHANGELOG.md](CHANGELOG.md) — изменения и bench-подписи.
 
 Лицензия: GPLv3, см. [LICENSE](LICENSE).

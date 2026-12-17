@@ -72,7 +72,7 @@
 
 ### P4. Сеть
 
-Делаем: smoke 10–50M для пайплайна, рабочий 200M–1B в chunk-binpack, epoch ~100M. Источники: UHO/DFRC/noob_3moves + SF self-play, затем retrain на Lc0-mix. Фильтры: early/random/smart skipping, TB-rescore, маты исключить. Val — отдельный binpack. Дедуп + проверка транспозиций.
+Делаем: smoke 10–50M для пайплайна, рабочий 200M–1B в chunk-binpack, epoch ~100M. Правила ведения и хранения ML-экспериментов — [`training/README.md`](training/README.md), форматы — [`training/SPEC.md`](training/SPEC.md). Источники: UHO/DFRC/noob_3moves + SF self-play, затем retrain на Lc0-mix. Фильтры: early/random/smart skipping, TB-rescore, маты исключить. Val — отдельный binpack. Дедуп + проверка транспозиций.
 
 Архитектура: HalfKA два аккумулятора `768x2 → 256x2 → 32 → 1`, CReLU. Храним score + result + ply + move. Loss — WDL с lambda. Квант QA255/QB64/SCALE400. Scalar-инференс, сверка Python↔C на 100 FEN. NEON только после accept скаляра. Fallback на классику. Smoke 1M — только проверка кода, не гейт силы.
 
@@ -134,3 +134,4 @@
 - 2026-12-14 — 1.0: зафиксирован. Все 10 правок применены: порядок P3, архитектура x2, P1 гейты, P2 PeSTO-only, P4 объёмы, P6 бюджеты, Kaggle 2xT4.
 - 2026-12-15 — 1.1: убрана привязка к 3+2; цель и гейты сформулированы через блиц без фиксации одного контроля.
 - 2026-12-17 — 1.1 (правка): раздел «Дальше» приведён к текущему состоянию — P0–P3 закрыты, следующий этап P4.
+- 2026-12-17 — 1.1 (правка): в P4 добавлены ссылки на правила и спецификацию ML-экспериментов (`training/`).

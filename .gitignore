@@ -33,7 +33,8 @@ __pycache__/
 *.onnx
 nets/
 datasets/
-results/
+/results/
+training/runs/
 fastchess/
 fastchess.exe
 ordo

@@ -144,6 +144,7 @@ python3 tools/measure.py ab --mode sprt --max-pairs 5000 \
 - **WDL:** log loss, Brier, калибровка. Лучше base rate, без overconfidence.
 - **Реранкер:** top-1 35–40%, top-3 65–70% на старте. Считаем acceptable set.
 - **Data scaling:** кривая 0.5/1/2/5M и дальше до 200M–1B. Решение — лить данные или менять архитектуру.
+- **Правила хранения и ведения ML-экспериментов:** [`training/README.md`](training/README.md); форматы манифеста, реестра артефактов и контракта сети — [`training/SPEC.md`](training/SPEC.md).
 
 ---
 
@@ -177,3 +178,4 @@ python3 tools/measure.py ab --mode sprt --max-pairs 5000 \
 - 2026-12-14 — 1.0: зафиксирован. SPRT model=logistic, CI 95% penta, тактика n≥1000, MAE с клипом, журнал расширен.
 - 2026-12-15 — 1.1: протокол A/B и ladder-v1, профили, манифест до старта, `tools/measure.py`, калибровка известными Elo/SPRT/no-op/seed, STS v6 guardrail (`tools/tactics.py`), расширенные анти-паттерны.
 - 2026-12-15 — 1.2: профиль `ab-3+2` переименован в `ab-blitz` (описание «блиц-профиль»), TC и условия замера те же.
+- 2026-12-17 — 1.2 (правка): в §4 добавлена ссылка на правила и спецификацию ML-экспериментов (`training/`).

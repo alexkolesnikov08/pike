@@ -5,6 +5,7 @@
 ## [Unreleased]
 
 ### Добавлено
+- Правила и спецификация ML-экспериментов (P4+): `training/README.md` — рабочий цикл, границы с ядром и `tools/`, что кладётся в git, хранение весов/датасетов в Kaggle/HF, MLflow-ready запись; `training/SPEC.md` — форматы ID, конфига, манифеста (`schema: 1`), реестра артефактов `training/artifacts.jsonl` и контракта сети Python↔C. `training/runs/` gitignored, `training/results/` участвует в git.
 - P2 baseline: PeSTO-оценка (материал, PST, tapered mg/eg, tempo, пара слонов), negamax/alpha-beta, quiescence, MVV-LVA, iterative deepening, UCI `info` с depth/score/nodes/time/pv.
 - Простейший бюджет времени для `go wtime/btime`; `go depth/nodes/movetime/infinite` работают.
 - Протокол измерений 1.1 (`METRICS.md`): A/B fixed-N, SPRT `model=logistic`, пул `ladder-v1`, парные pentanomial 95% CI, манифест до старта с SHA256 книги/движков, запрет `-recover`, калибровка стенда.
@@ -16,6 +17,7 @@
 - P3: `Position::make_null/unmake_null` для null move; PV не обрывается TT-cutoff на PV-узлах; оценки, зависящие от повторений, не сохраняются в TT.
 
 ### Изменено
+- `.gitignore`: корневое `results/` ограничено `/results/`, добавлен `training/runs/` — чтобы `training/results/` можно было коммитить, а сырьё запусков оставалось локальным.
 - Документы: убрана привязка к 3+2 из названия и описания проекта — Pike позиционируется как блиц-движок без фиксации одного контроля времени. Профиль `ab-3+2` переименован в `ab-blitz` (`METRICS` 1.2, условия замера те же).
 - `README.md`: добавлен блок результатов P3 (внешний preview ~2250 Elo, `ladder-v1` 2314,5 ± 166,9, A/B против P2, STS v6) и актуальный статус P0–P3.
 - CMake: при включённом `BUILD_TESTING` Python 3 для smoke-тестов теперь `REQUIRED`; только движок без Python собирается с `-DBUILD_TESTING=OFF` (см. `README.md`). Обновлены тесты и документация.
