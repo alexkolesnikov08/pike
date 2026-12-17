@@ -31,7 +31,10 @@ const TTEntry* TranspositionTable::probe(Key key) const {
         return nullptr;
     }
     const TTEntry& entry = entries_[key & mask_];
-    return entry.key == key ? &entry : nullptr;
+    // Пустая запись (после clear/resize) имеет key=0 и depth=-1; валидные
+    // store пишут depth >= 0 (search — только >= 1), поэтому ключ 0 по
+    // пустой записи попаданием не считается.
+    return entry.key == key && entry.depth >= 0 ? &entry : nullptr;
 }
 
 void TranspositionTable::store(Key key, Key history, int depth, int score, int flag, Move best,
