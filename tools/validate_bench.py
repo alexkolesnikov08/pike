@@ -18,6 +18,7 @@ import argparse
 import datetime as dt
 import json
 import math
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -30,10 +31,76 @@ FAKE = Path(__file__).resolve().parent / "fake_scripted_uci.py"
 DEFAULT_WORK = REPO_ROOT / "bench/runs" / (
     "validation-" + dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
 )
+FIRST_REPEAT_SEED = 20261215
+# Потолок --fake-pairs: на порядки выше любого реального прогона (10–10^5 пар),
+# но достаточно мал, чтобы счётчики в fake_expected_ci/penta_stats гарантированно
+# помещались во float без OverflowError (int->float переполняется лишь около
+# 10^308; 10^9 — с огромным запасом ниже, а 10**400/10**20 отвергаются рано).
+FAKE_PAIRS_MAX = 1_000_000_000
+MAX_FAKE_PAIRS = FAKE_PAIRS_MAX
 
 
-def engine(name: str, cmd: str, args: str = "", opts: list[str] | None = None) -> measure.EngineSpec:
-    return measure.EngineSpec(name=name, cmd=cmd, args=args, opts=list(opts or []))
+def _validate_fake_pairs(value: Any, *, flag: str = "--fake-pairs") -> int:
+    """Строгая проверка fake_pairs: int (не bool), >= 10, кратно 10, <= FAKE_PAIRS_MAX.
+
+    Гигантские int (10**400) раньше проходили проверку «>= 10 и кратно 10» и
+    падали OverflowError уже в penta_stats после создания work_dir. Теперь —
+    ValueError с именем флага до создания work_dir/запусков; main ловит его
+    и возвращает 1 без traceback.
+    """
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value < 10
+        or value % 10 != 0
+        or value > FAKE_PAIRS_MAX
+    ):
+        raise ValueError(
+            f"{flag} (fake_pairs) должен быть целым >= 10, кратным 10 "
+            f"и <= {FAKE_PAIRS_MAX}, получено {value!r}"
+        )
+    return value
+
+
+def _path_arg(value: Any, flag: str) -> Path:
+    """Строгий адаптер пути CLI-поля: str/bytes/os.PathLike -> Path.
+
+    os.PathLike с bytes-``__fspath__`` нормализуем через
+    ``os.fsdecode(os.fspath(value))`` (как measure._path_text /
+    fastchess_identity); Path(custom_bytes_pathlike) иначе падал бы
+    TypeError. None/bool/int/объект без ``__fspath__``/пустые — ValueError
+    с именем флага и repr значения, до создания work_dir.
+    """
+    if isinstance(value, bool) or not isinstance(value, (str, bytes, os.PathLike)):
+        raise ValueError(f"{flag} должен быть непустым путём, получено {value!r}")
+    try:
+        text = os.fsdecode(os.fspath(value))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"{flag} должен быть непустым путём, получено {value!r}"
+        ) from exc
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError(f"{flag} должен быть непустым путём, получено {value!r}")
+    return Path(text)
+
+
+def engine(
+    name: str,
+    cmd: str,
+    args: str = "",
+    opts: list[str] | tuple[str, ...] | None = None,
+) -> measure.EngineSpec:
+    # None → [], list/tuple → list, иначе ValueError до любых каталогов:
+    # ``list(opts or [])`` превращал строку опций в список символов.
+    if opts is None:
+        opt_list: list[str] = []
+    elif isinstance(opts, (list, tuple)):
+        opt_list = list(opts)
+    else:
+        raise ValueError(
+            f"--engine-opt должен быть списком строк, получено {opts!r}"
+        )
+    return measure.EngineSpec(name=name, cmd=cmd, args=args, opts=opt_list)
 
 
 def fake_engine(role: str, pattern: str, python: str) -> measure.EngineSpec:
@@ -46,8 +113,7 @@ def fake_engine(role: str, pattern: str, python: str) -> measure.EngineSpec:
 
 def fake_expected_ci(pattern: str, pairs: int) -> tuple[float, float]:
     """Ожидаемые 95% CI пентаномиального счёта для скриптованного шаблона."""
-    if pairs < 10 or pairs % 10 != 0:
-        raise ValueError("pairs должен быть положительным и кратным 10")
+    pairs = _validate_fake_pairs(pairs)
     unit = pairs // 10
     counts = {
         "p65": {"LL": 0, "LD": 0, "WL": 7 * unit, "DD": 0, "WD": 0, "WW": 3 * unit},
@@ -171,12 +237,108 @@ def check_fake_fixed(
 
 
 def validate(args: argparse.Namespace) -> int:
-    fastchess = Path(args.fastchess).resolve()
-    senpai = Path(args.senpai).resolve()
-    work_dir = Path(args.work_dir).resolve()
+    # Дефолты отсутствующих полей — до любых обращений к args.
+    # Ручной Namespace/SimpleNamespace (тесты, программные вызовы) может
+    # не нести необязательных полей argparse; ранняя проверка ниже
+    # использовала getattr с дефолтом, но не записывала его обратно, и
+    # поздние прямые обращения (args.fake_pairs и т.п.) падали с
+    # AttributeError уже после создания work_dir и selfcheck. Присутствующие
+    # значения (включая None) не трогаем — их валидируют проверки ниже.
+    _arg_defaults: dict[str, Any] = {
+        "fastchess": str(measure.DEFAULT_FASTCHESS),
+        "senpai": str(REPO_ROOT / "bench/engines/senpai-src/src/senpai"),
+        "work_dir": str(DEFAULT_WORK),
+        "fake_pairs": 100,
+        "sprt_max_pairs": 200,
+        "noop_pairs": 50,
+        "repeat_pairs": 50,
+        "repeat_seed": 20261216,
+        "skip_senpai": False,
+    }
+    for _field_name, _default_value in _arg_defaults.items():
+        if not hasattr(args, _field_name):
+            setattr(args, _field_name, _default_value)
+
+    # skip_senpai фиксируем до валидации путей (дефолт False выше):
+    # при --skip-senpai senpai не используется вовсе, и пустой/None путь
+    # к нему — не ошибка (раньше безусловная проверка ломала
+    # `--senpai "" --skip-senpai`). fastchess/work_dir нужны всегда.
+    # Строгий bool: ``bool("false")`` коэрсил строку в True, а int 0/1 —
+    # не bool (bool — подкласс int, наоборот неверно). Отсутствующий
+    # атрибут уже получил дефолт False выше; CLI store_true даёт bool.
+    skip_senpai_value = getattr(args, "skip_senpai", False)
+    if not isinstance(skip_senpai_value, bool):
+        raise ValueError(
+            f"--skip-senpai должен быть bool, получено {skip_senpai_value!r}"
+        )
+    skip_senpai = skip_senpai_value
+
+    # Присутствующие None/пустые/не-строки у путей — ранний ValueError с
+    # именем флага, а не TypeError из Path(None) (main ловит только
+    # OSError/ValueError/RuntimeError) и не создание work_dir. Дефолты
+    # выше применяются только при отсутствии атрибута.
+    _path_fields = [
+        ("fastchess", "--fastchess"),
+        ("work_dir", "--work-dir"),
+    ]
+    if not skip_senpai:
+        _path_fields.append(("senpai", "--senpai"))
+    # Единый строгий адаптер: str/bytes/любой os.PathLike (включая
+    # bytes-fspath) -> Path; прочие PathLike раньше отвергались, хотя
+    # measure.fastchess_identity принимает любой PathLike.
+    _normalized_paths: dict[str, Path] = {}
+    for _field_name, _flag_name in _path_fields:
+        _normalized_paths[_field_name] = _path_arg(
+            getattr(args, _field_name, None), _flag_name
+        )
+
+    fastchess = _normalized_paths["fastchess"].resolve()
+    # При skip_senpai senpai в Path не превращаем: значение может быть
+    # пустым/None и до использования в ветке ниже не доходит.
+    senpai: Path | None = (
+        None if skip_senpai else _normalized_paths["senpai"].resolve()
+    )
+    work_dir = _normalized_paths["work_dir"].resolve()
     python = sys.executable
     scenarios: list[dict[str, Any]] = []
 
+    # Диапазон seed — до создания work_dir и любых запусков (тот же
+    # uint64-контракт, что у --srand в measure).
+    measure.validate_srand(args.repeat_seed, name="--repeat-seed")
+
+    if args.repeat_seed == FIRST_REPEAT_SEED:
+        raise ValueError(
+            f"--repeat-seed ({args.repeat_seed}) совпадает с первым seed повтора "
+            f"({FIRST_REPEAT_SEED}): «повтор» был бы тем же прогоном; укажите другой seed"
+        )
+
+    # Число пар каждого сценария — тоже до создания work_dir/запусков:
+    # 0/-1 раньше доходили до measure и падали уже внутри прогонов.
+    # Отсутствующие поля уже получили дефолты argparse в начале validate().
+    _pair_defaults = {
+        "fake_pairs": 100,
+        "sprt_max_pairs": 200,
+        "noop_pairs": 50,
+        "repeat_pairs": 50,
+    }
+    for field_name, default_value in _pair_defaults.items():
+        value = getattr(args, field_name, default_value)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            flag = "--" + field_name.replace("_", "-")
+            raise ValueError(f"{flag} должен быть целым >= 1, получено {value!r}")
+
+    # fake_pairs дополнительно обязан быть кратен 10: контракт
+    # fake_expected_ci (pairs < 10 или не кратен 10 — ValueError уже
+    # внутри сценариев, когда work_dir создан и прогоны частично сделаны).
+    _fake_pairs_value = _validate_fake_pairs(
+        getattr(args, "fake_pairs", _pair_defaults["fake_pairs"])
+    )
+    args.fake_pairs = _fake_pairs_value
+
+    if work_dir.exists() and not work_dir.is_dir():
+        raise FileExistsError(
+            f"путь результата существует и не является каталогом: {work_dir}"
+        )
     if work_dir.exists() and any(work_dir.iterdir()):
         print(f"ошибка: каталог валидации уже не пуст: {work_dir}", file=sys.stderr)
         return 1
@@ -189,7 +351,9 @@ def validate(args: argparse.Namespace) -> int:
             cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,
-            timeout=60,
+            # Лимит CTest — 180 с; smoke под нагрузкой занимает 35–52 с
+            # и больше, поэтому 60 с давал ложный TimeoutExpired.
+            timeout=180,
         )
         if smoke.returncode != 0:
             raise AssertionError(f"measure_smoke упал: {smoke.stdout}\n{smoke.stderr}")
@@ -354,7 +518,7 @@ def validate(args: argparse.Namespace) -> int:
             pair_opts = ["option.Hash=16", "option.Threads=1"]
             deltas: list[dict[str, Any] | None] = []
             errors: list[str] = []
-            for idx, srand in enumerate((20261215, args.repeat_seed)):
+            for idx, srand in enumerate((FIRST_REPEAT_SEED, args.repeat_seed)):
                 res, err = run_case(
                     work_dir, f"repeat_{idx + 1}", fastchess=fastchess,
                     profile_name="ab-10+0.1", profile=measure.resolve_profile("ab-10+0.1", srand=srand),
@@ -474,7 +638,11 @@ def main() -> int:
     args = parser.parse_args()
     if args.fake_pairs < 10 or args.fake_pairs % 10 != 0:
         parser.error("--fake-pairs должен быть положительным кратен 10")
-    return validate(args)
+    try:
+        return validate(args)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"ошибка: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
