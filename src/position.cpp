@@ -167,6 +167,7 @@ bool Position::parse_fen(std::string_view fen) {
     int rank = RANK_8;
     int file = FILE_A;
     int slashes = 0;
+    bool prev_digit = false;
     for (const char c : placement) {
         if (c == '/') {
             if (file != 8 || rank == 0) {
@@ -175,12 +176,20 @@ bool Position::parse_fen(std::string_view fen) {
             --rank;
             file = 0;
             ++slashes;
+            prev_digit = false;
         } else if (c >= '1' && c <= '8') {
+            // Соседние цифры пустых клеток запрещены: канонический FEN
+            // записывает каждую серию пустых клеток одной цифрой.
+            if (prev_digit) {
+                return false;
+            }
+            prev_digit = true;
             file += c - '0';
             if (file > 8) {
                 return false;
             }
         } else {
+            prev_digit = false;
             const Piece pc = piece_from_char(c);
             if (!is_ok(pc) || file > 7 || rank < 0) {
                 return false;
