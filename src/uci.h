@@ -8,6 +8,7 @@
 #include <sstream>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 namespace pike {
 
@@ -27,6 +28,8 @@ class UCI {
         int depth = 0;
         long long nodes = 0;
         bool infinite = false;
+        bool ponder = false;
+        std::vector<Move> searchmoves;
     };
 
     void send(std::string_view line);
@@ -47,6 +50,7 @@ class UCI {
     Position pos_;
     std::thread search_thread_;
     std::atomic<bool> stop_{false};
+    std::atomic<bool> ponderhit_{false};
     // Решение «печатать ли bestmove» и установка suppress в stop_search(false)
     // сериализуются отдельным мьютексом; во время join он не удерживается.
     bool suppress_bestmove_ = false;

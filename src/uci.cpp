@@ -8,8 +8,10 @@
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
+#include <exception>
 #include <iostream>
 #include <limits>
+#include <new>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -111,7 +113,13 @@ void UCI::cmd_setoption(std::istringstream& is) {
     }
     // resize/clear нельзя делать, пока фоновый поиск читает TT.
     stop_search(false);
-    tt_.resize(static_cast<std::size_t>(mb));
+    try {
+        tt_.resize(static_cast<std::size_t>(mb));
+    } catch (const std::bad_alloc&) {
+        send("info string Hash resize failed");
+    } catch (const std::exception&) {
+        send("info string Hash resize failed");
+    }
 }
 
 void UCI::cmd_display() {
@@ -179,7 +187,9 @@ void UCI::cmd_position(std::istringstream& is) {
 
     if (has_moves) {
         while (is >> token) {
-            const Move m = next.move_from_uci(token);
+            // Как в searchmoves: ходы нормализуем к нижнему регистру,
+            // в сообщении об ошибке остаётся исходный токен.
+            const Move m = next.move_from_uci(lower_ascii(token));
             if (m == MOVE_NONE || !next.is_legal(m)) {
                 send("info string illegal move: " + token);
                 return;
@@ -201,6 +211,7 @@ void UCI::start_search(const Limits& limits) {
         suppress_bestmove_ = false;
     }
     stop_.store(false, std::memory_order_release);
+    ponderhit_.store(false, std::memory_order_release);
 
     const Position snapshot = pos_;
     search_thread_ = std::thread([this, snapshot, limits]() {
@@ -209,36 +220,20 @@ void UCI::start_search(const Limits& limits) {
         search_limits.nodes = limits.nodes;
         search_limits.movetime = limits.movetime;
         search_limits.infinite = limits.infinite;
+        search_limits.searchmoves = limits.searchmoves;
 
         // P3 time management: soft проверяется между итерациями, hard —
         // в поиске каждые 1024 узла. База: usable/20 + inc/2,
         // hard <= min(3*soft, 0.81*usable); оставляем Move Overhead.
-        if (!search_limits.infinite && search_limits.movetime < 0) {
+        if (search_limits.movetime < 0) {
             const Color us = snapshot.side_to_move();
-            constexpr long long kMaxClock = 24LL * 60 * 60 * 1000; // сатурация 24 ч
             const long long raw_remaining = us == WHITE ? limits.wtime : limits.btime;
             const long long raw_increment = us == WHITE ? limits.winc : limits.binc;
             if (raw_remaining >= 0) {
-                constexpr long long kMoveOverhead = 30;
-                constexpr long long kMinThink = 20;
-                const long long remaining = std::min(raw_remaining, kMaxClock);
-                const long long increment = std::clamp(raw_increment, 0LL, kMaxClock);
-                const long long usable = std::max(0LL, remaining - kMoveOverhead);
-                const int div = limits.movestogo > 0 ? std::max(1, limits.movestogo) : 20;
-                const long long base = std::min(usable / div + increment / 2, kMaxClock);
-                long long soft = base;
-                long long hard = std::min(3 * base, (81 * usable) / 100);
-                if (hard < soft) {
-                    soft = hard;
-                }
-                if (usable <= 2) {
-                    soft = 0;
-                    hard = 0;
-                } else if (soft > 0 && soft < kMinThink) {
-                    soft = std::min(hard, kMinThink);
-                }
-                search_limits.soft_time = std::max(0LL, soft);
-                search_limits.hard_time = std::max(0LL, hard);
+                const TimeBudget budget =
+                    compute_time_budget(raw_remaining, raw_increment, limits.movestogo);
+                search_limits.soft_time = budget.soft_ms;
+                search_limits.hard_time = budget.hard_ms;
             }
         }
         if (!search_limits.infinite && search_limits.movetime < 0 && search_limits.soft_time < 0 &&
@@ -252,7 +247,7 @@ void UCI::start_search(const Limits& limits) {
             constexpr int kMate = 31000;
             if (std::abs(info.score) > kMate - 128) {
                 const int plies = kMate - std::abs(info.score);
-                const int moves = (plies + 1) / 2;
+                const int moves = std::max(1, (plies + 1) / 2);
                 out << "mate " << (info.score > 0 ? moves : -moves);
             } else {
                 out << "cp " << info.score;
@@ -267,10 +262,27 @@ void UCI::start_search(const Limits& limits) {
             send(out.str());
         };
 
+        // Ponder-семантика: до ponderhit (или stop) поиск не запускается,
+        // ponder-сессия просто ждёт. Searcher стартует внутри search()
+        // после ожидания, поэтому тайм-бюджет считается от фактического
+        // старта после ponderhit; расчёт выше — только числа SearchLimits.
+        // Если stop_ уже true, search быстро вернёт fallback-ход.
+        if (limits.ponder) {
+            while (!ponderhit_.load(std::memory_order_acquire) &&
+                   !stop_.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+
         const SearchResult result = search(snapshot, search_limits, stop_, tt_, on_info);
 
-        // UCI: в режиме infinite bestmove уходит только после stop.
-        if (limits.infinite) {
+        // UCI: в режиме infinite bestmove уходит только после stop, кроме
+        // ponder+infinite после ponderhit: поиск там уже стартовал по
+        // ponderhit и завершился по своим лимитам (depth/nodes/время) —
+        // ждать stop не надо. Без явных лимитов такой поиск идёт до stop сам.
+        // Не-infinite ponder после ponderhit проходит обычные лимиты/время
+        // и bestmove печатается сразу ниже, без дополнительного ожидания.
+        if (limits.infinite && !(limits.ponder && ponderhit_.load(std::memory_order_acquire))) {
             while (!stop_.load(std::memory_order_acquire)) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
@@ -298,20 +310,49 @@ void UCI::stop_search(bool emit_bestmove) {
 
 void UCI::cmd_go(std::istringstream& is) {
     Limits limits;
-    bool ponder = false;
+    // Предупреждение про mate отправляется только после полного
+    // успешного разбора команды: при ошибке валидации (невалидное
+    // значение, пустой searchmoves, битый ход) fallback-поиска нет,
+    // и предупреждение «mate not supported» было бы ложным.
+    bool mate_warning = false;
+    bool in_searchmoves = false;
+    int searchmoves_segment = 0;
+    const auto is_go_keyword = [](std::string_view keyword) {
+        return keyword == "infinite" || keyword == "ponder" || keyword == "searchmoves" ||
+               keyword == "mate" || keyword == "wtime" || keyword == "btime" || keyword == "winc" ||
+               keyword == "binc" || keyword == "movetime" || keyword == "movestogo" ||
+               keyword == "depth" || keyword == "nodes";
+    };
     std::string token;
     while (is >> token) {
         const std::string keyword = lower_ascii(token);
+        if (in_searchmoves && !is_go_keyword(keyword)) {
+            const Move m = pos_.move_from_uci(lower_ascii(token));
+            if (m == MOVE_NONE || !pos_.is_legal(m)) {
+                send("info string invalid move in searchmoves: " + token);
+                return;
+            }
+            limits.searchmoves.push_back(m);
+            ++searchmoves_segment;
+            continue;
+        }
+        if (in_searchmoves) {
+            // Ключевое слово завершает список ходов.
+            if (searchmoves_segment == 0) {
+                send("info string searchmoves requires at least one move");
+                return;
+            }
+            in_searchmoves = false;
+        }
         if (keyword == "infinite") {
             limits.infinite = true;
         } else if (keyword == "ponder") {
-            ponder = true;
+            limits.ponder = true;
         } else if (keyword == "searchmoves") {
-            send("info string searchmoves not supported");
-            return;
+            in_searchmoves = true;
+            searchmoves_segment = 0;
         } else if (keyword == "mate") {
-            send("info string mate not supported");
-            return;
+            mate_warning = true;
         } else if (keyword == "wtime" || keyword == "btime" || keyword == "winc" ||
                    keyword == "binc" || keyword == "movetime" || keyword == "movestogo" ||
                    keyword == "depth" || keyword == "nodes") {
@@ -370,11 +411,14 @@ void UCI::cmd_go(std::istringstream& is) {
         }
     }
 
-    if (ponder) {
-        // Ponder не рекламируется и не поддерживается: не запускаем поиск,
-        // иначе GUI получит bestmove, которого не ждёт.
-        send("info string ponder not supported");
+    if (in_searchmoves && searchmoves_segment == 0) {
+        send("info string searchmoves requires at least one move");
         return;
+    }
+    // Команда валидна целиком: ровно одно предупреждение про mate
+    // (даже при повторных токенах mate), затем старт поиска.
+    if (mate_warning) {
+        send("info string mate not supported");
     }
     start_search(limits);
 }
@@ -456,7 +500,8 @@ void UCI::loop() {
         } else if (command == "position") {
             cmd_position(is);
         } else if (command == "go") {
-            stop_search(true);
+            // Остановку старого поиска делает только валидный cmd_go через
+            // start_search: ошибочный go не должен убивать go infinite.
             cmd_go(is);
         } else if (command == "stop") {
             stop_search(true);
@@ -475,7 +520,7 @@ void UCI::loop() {
             stop_search(false);
             tt_.clear();
         } else if (command == "ponderhit") {
-            // Ponder не поддерживается.
+            ponderhit_.store(true, std::memory_order_release);
         } else {
             send("info string unknown command: " + token);
         }
