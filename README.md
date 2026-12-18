@@ -90,7 +90,7 @@ printf 'uci\nisready\nposition startpos\ngo movetime 100\nquit\n' | ./build/pike
 
 - `src/` — ядро и UCI.
 - `tests/` — unit/perft, дымовой UCI-тест и тесты измерительного протокола.
-- `docs/` — UCI-спецификация (`docs/UCI.md`) и история ревью (`docs/review-log.md`).
+- `docs/` — UCI-спецификация (`docs/UCI.md`), история ревью (`docs/review-log.md`) и research-записки (`docs/research/`).
 - `training/` — правила и спецификация ML-экспериментов (P4+), отдельный Python-проект; сейчас только документы.
 - `tools/referee.py` — судья случайных партий.
 - `tools/measure.py`, `tools/validate_bench.py`, `tools/ladder.py`, `tools/tactics.py` — A/B, SPRT, калибровка стенда, `ladder-v1` и STS v6 guardrail.
@@ -105,6 +105,7 @@ printf 'uci\nisready\nposition startpos\ngo movetime 100\nquit\n' | ./build/pike
 - [COOKBOOKS.md](COOKBOOKS.md) — отложенные кукбуки.
 - [docs/UCI.md](docs/UCI.md) — спецификация UCI-команд и семантики поиска.
 - [docs/review-log.md](docs/review-log.md) — история циклов ревью.
+- [docs/research/openbench.md](docs/research/openbench.md) — оценка применимости OpenBench; [docs/research/kaggle-cpu.md](docs/research/kaggle-cpu.md) — CPU Kaggle против локального Mac.
 - [training/README.md](training/README.md) — правила ML-экспериментов; [training/SPEC.md](training/SPEC.md) — форматы манифеста, реестра артефактов и контракта сети.
 - [CHANGELOG.md](CHANGELOG.md) — изменения и bench-подписи.
 
