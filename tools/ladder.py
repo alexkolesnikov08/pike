@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Пул ladder-v1: калибровка якорей и гаунтлет Pike через Ordo.
 
 anchors.csv (по умолчанию bench/ladder-v1/anchors.csv):
@@ -24,7 +25,6 @@ import argparse
 import csv
 import datetime as dt
 import hashlib
-import json
 import math
 import os
 import re

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // PeSTO: материал + piece-square tables, tapered mg/eg.
 // Таблицы из PeSTO's Evaluation Function (Ronald Friederich, RofChade/PeSTO),
 // опубликованы на Chess Programming Wiki. Значения не меняем до SPSA.

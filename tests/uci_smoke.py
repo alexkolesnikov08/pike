@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Дымовой тест UCI-протокола. Только стандартная библиотека."""
 
 from __future__ import annotations

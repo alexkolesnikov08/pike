@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Дымовые тесты измерительного протокола (без fastchess, только stdlib)."""
 
 from __future__ import annotations
@@ -2522,7 +2523,7 @@ def test_tactics_parse_epd() -> None:
 
         # BOM (utf-8-sig): первое поле FEN без \ufeff, позиция парсится.
         bom_path = root / "bom.epd"
-        bom_path.write_bytes(b"\xef\xbb\xbf" + f'{fen} ; c9 "e2e4"; id "bom";\n'.encode("utf-8"))
+        bom_path.write_bytes(b"\xef\xbb\xbf" + f'{fen} ; c9 "e2e4"; id "bom";\n'.encode())
         bom_positions = tactics.parse_epd(bom_path)
         assert len(bom_positions) == 1, bom_positions
         assert bom_positions[0]["fen"] == fen + " 0 1", bom_positions[0]
@@ -7456,7 +7457,6 @@ def test_r22_regressions() -> None:
     import contextlib
     import csv as csv_module
     import io
-    import json
     import os
     import subprocess
     from unittest import mock
@@ -8010,8 +8010,6 @@ def test_r22_regressions() -> None:
 def test_r23_regressions() -> None:
     import argparse
     import csv as csv_module
-    import io
-    import json
     import os
     import random
     import re
@@ -8112,7 +8110,7 @@ def test_r23_regressions() -> None:
                 1 for s in segments if {"White", "Black", "Result"} <= {k for k, _ in s}
             )
             boundary = 0
-            for prev, nxt in zip(segments, segments[1:]):
+            for prev, nxt in zip(segments, segments[1:], strict=False):
                 prev_tail = any(k in _tail_tags for k, _ in prev)
                 first = nxt[0][0]
                 if first in _start_tags:
@@ -8385,7 +8383,7 @@ def test_r23_regressions() -> None:
         try:
             measure.validate_engine_name("🚀")
         except ValueError as exc:
-            raise AssertionError(f"эмодзи в имени не должен отвергаться: {exc}")
+            raise AssertionError(f"эмодзи в имени не должен отвергаться: {exc}") from exc
 
         bad_specs = [
             measure.EngineSpec(name="A", cmd=None),
@@ -9480,7 +9478,7 @@ def test_r24_regressions() -> None:
                 "# 11. EOF после close(stdout)+sleep: синхронизация через marker,",
                 "# а не стартом таймера после Popen (планировщик мог съесть sleep).",
                 f"eng = RealEngine({str(eof_ref)!r})",
-                f"_marker_deadline = time.perf_counter() + 5.0",
+                "_marker_deadline = time.perf_counter() + 5.0",
                 f"while not os.path.exists({str(eof_marker)!r}):",
                 "    assert time.perf_counter() < _marker_deadline, 'marker EOF fake не появился за 5 с'",
                 "    time.sleep(0.01)",
@@ -10352,7 +10350,6 @@ def test_r26_regressions() -> None:
     import shlex
     import subprocess
     import time
-    from types import SimpleNamespace
     from unittest import mock
 
     import ladder
@@ -10900,7 +10897,7 @@ def test_r27_regressions() -> None:
             json_path,
             {
                 "identity": identity,
-                BytesPath("ключ".encode("utf-8")): b"./engine",
+                BytesPath("ключ".encode()): b"./engine",
                 "nested": [BytesPath(b"./x"), b"y", (BytesPath(b"./z"),)],
             },
         )
@@ -11117,7 +11114,9 @@ def test_r27_regressions() -> None:
             ns_values[field_name] = bad_value
             expect_value_error(
                 f"validate {field_name}={bad_value!r}",
-                lambda ns=SimpleNamespace(**ns_values): validate_bench.validate(ns),
+                lambda values=ns_values: validate_bench.validate(
+                    SimpleNamespace(**values)
+                ),
                 flag,
             )
             assert not bad_work_path.exists(), (field_name, bad_value)
@@ -11484,7 +11483,7 @@ def test_r27_regressions() -> None:
         assert all("\ufeff" not in p["fen"] for p in glued_positions), glued_positions
         first_bom_epd = root / "r27_first_bom.epd"
         first_bom_epd.write_bytes(
-            b"\xef\xbb\xbf" + f'{start_fen4} ; c9 "e2e4"; id "first";\n'.encode("utf-8")
+            b"\xef\xbb\xbf" + f'{start_fen4} ; c9 "e2e4"; id "first";\n'.encode()
         )
         first_positions = tactics.parse_epd(first_bom_epd)
         assert len(first_positions) == 1 and first_positions[0]["id"] == "first", first_positions

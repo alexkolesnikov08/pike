@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 # /// script
 # requires-python = ">=3.10"
 # dependencies = ["chess>=1.9"]
@@ -192,7 +193,7 @@ class Engine:
                     raise EngineError(
                         f"engine output decode error: {read_error}; "
                         f"stderr={self.stderr_lines!r}"
-                    )
+                    ) from None
                 continue
             if line is None:
                 read_error = getattr(self, "read_error", None)

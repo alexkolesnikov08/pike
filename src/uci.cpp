@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include "bitboard.h"
 #include "movegen.h"
 #include "perft.h"

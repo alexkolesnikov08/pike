@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Тактическая/стратегическая сюита STS v6 (1188 позиций) для guardrail.
 
 Сюита: STS1-STS15_LAN_v6.epd (fsmosca/STS-Rating, MIT; 1188 позиций,
@@ -867,7 +868,13 @@ def parse_epd(path: Path) -> list[dict[str, str]]:
         sts_bm_move: str | None = None
 
         def validate_counter(
-            token: str, field: str, pattern: str, minimum: int, desc: str
+            token: str,
+            field: str,
+            pattern: str,
+            minimum: int,
+            desc: str,
+            line: str = line,
+            line_no: int = line_no,
         ) -> None:
             int_max = 2147483647
             if (
@@ -1178,7 +1185,7 @@ class WorkerEngine:
             except queue.Empty:
                 read_error = getattr(self, "read_error", None)
                 if read_error:
-                    raise RuntimeError(f"ошибка вывода движка: {read_error}")
+                    raise RuntimeError(f"ошибка вывода движка: {read_error}") from None
                 continue
             if line is None:
                 read_error = getattr(self, "read_error", None)

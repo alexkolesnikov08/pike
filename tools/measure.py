@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Измерительный протокол Pike: анализ PGN, fixed-N A/B, SPRT и калибровка.
 
 Только стандартная библиотека Python 3.10+. Скрипт не знает про UCI движков,
@@ -180,8 +181,10 @@ def penta_stats(
             var_num / (16 * pairs * pairs * pairs) if var_num > 0 else 0.0
         )
     else:
-        score = sum(c * x for c, x in zip(counts5, scores_bins)) / pairs
-        variance = sum(c * (x - score) ** 2 for c, x in zip(counts5, scores_bins)) / pairs
+        score = sum(c * x for c, x in zip(counts5, scores_bins, strict=True)) / pairs
+        variance = sum(
+            c * (x - score) ** 2 for c, x in zip(counts5, scores_bins, strict=True)
+        ) / pairs
         variance_per_pair = variance / pairs
     se_score = math.sqrt(max(0.0, variance_per_pair))
 
@@ -268,7 +271,7 @@ def _solve_mle_theta(scores: list[float], probs: list[float], s: float) -> float
     if s <= 0.0 or s >= 1.0:
         raise ValueError("SPRT score must be in (0,1)")
     f = lambda theta: sum(
-        p * (a - s) / (1.0 + theta * (a - s)) for a, p in zip(scores, probs)
+        p * (a - s) / (1.0 + theta * (a - s)) for a, p in zip(scores, probs, strict=True)
     )
     lo = -1.0 / (scores[-1] - s)
     hi = -1.0 / (scores[0] - s)
@@ -288,7 +291,7 @@ def _solve_mle_theta(scores: list[float], probs: list[float], s: float) -> float
 
 def _sprt_mle_dist(scores: list[float], probs: list[float], s: float) -> list[float]:
     theta = _solve_mle_theta(scores, probs, s)
-    return [p / (1.0 + theta * (a - s)) for a, p in zip(scores, probs)]
+    return [p / (1.0 + theta * (a - s)) for a, p in zip(scores, probs, strict=True)]
 
 
 def sprt_llr(
@@ -326,9 +329,9 @@ def sprt_llr(
     s1 = lelo_to_score(elo1)
     p0 = _sprt_mle_dist(scores, probs, s0)
     p1 = _sprt_mle_dist(scores, probs, s1)
-    lpr = [math.log(b) - math.log(a) for a, b in zip(p0, p1)]
+    lpr = [math.log(b) - math.log(a) for a, b in zip(p0, p1, strict=True)]
     try:
-        llr = total * sum(pr * l for pr, l in zip(probs, lpr))
+        llr = total * sum(pr * l for pr, l in zip(probs, lpr, strict=True))
     except OverflowError as exc:
         raise ValueError(
             "SPRT: объём выборки слишком велик для float"
@@ -1540,7 +1543,7 @@ def analyze_pgn(
             grouped[key].append(rec)
         pair_groups = [grouped[k] for k in order]
         pairs_total = len(pair_groups)
-        for round_key, group in zip(order, pair_groups):
+        for round_key, group in zip(order, pair_groups, strict=True):
             if len(group) != 2:
                 errors.append(f"раунд {round_key!r}: {len(group)} партий вместо 2")
                 continue
