@@ -4,6 +4,13 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-and-test:
     strategy:
@@ -26,7 +33,7 @@ jobs:
           fi
 
       - name: Configure
-        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS=-Werror
 
       - name: Build
         run: cmake --build build
@@ -52,6 +59,7 @@ jobs:
           cmake -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug
           -DPIKE_SANITIZE=ON -DPIKE_VERIFY=ON
           -DCMAKE_CXX_COMPILER=clang++
+          -DCMAKE_CXX_FLAGS=-Werror
 
       - name: Build
         run: cmake --build build-asan
@@ -61,6 +69,31 @@ jobs:
         env:
           ASAN_OPTIONS: detect_leaks=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+
+  engine-only:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+
+      - name: Configure without tests and Python
+        run: >
+          cmake -B build-engine -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DBUILD_TESTING=OFF -DCMAKE_CXX_FLAGS=-Werror
+
+      - name: Build
+        run: cmake --build build-engine
+
+      - name: UCI smoke
+        run: |
+          out="$(printf 'uci\nisready\nquit\n' | ./build-engine/pike)"
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -qx uciok
+          printf '%s\n' "$out" | grep -qx readyok
 
   format:
     runs-on: ubuntu-latest
@@ -75,3 +108,14 @@ jobs:
           clang-format --version
           find src tests -type f \( -name '*.cpp' -o -name '*.h' \) -print0 \
             | xargs -0 clang-format --dry-run --Werror
+
+  python-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ruff
+        run: pip install ruff==0.16.6
+
+      - name: Ruff check
+        run: ruff check tools tests
