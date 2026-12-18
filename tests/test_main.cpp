@@ -2038,35 +2038,39 @@ void test_search() {
     }
 
     // Регрессия 14-го цикла: пат после null-хода. В поиске этой позиции
-    // на глубине 6 встречаются узлы (depth>=3, не шах, rule50<90,
+    // на глубине 8 встречаются узлы (depth>=3, не шах, rule50<90,
     // не пешечный материал, static eval >= beta при beta<=0), где после
     // do_null() соперник остаётся без легальных ходов и не под шахом.
     // Дочерний negamax возвращал 0 с rep_dependent=false, и старый код
     // принимал это за NMP-cutoff. После фикса null-поиск там не
-    // применяется и идут реальные ходы: на текущем порядке ходов
-    // корректный результат — score 0, best b7b1, nodes 36118 (TT 1 МБ);
-    // мутант без гарда opponent_has_move даёт другие nodes.
+    // применяется и идут реальные ходы.
+    // На depth 6 stale-узел после null даёт ложный cutoff за 1 узел, и
+    // корректный перебор единственного хода тоже за 1 узел, поэтому depth 6
+    // не различает. На depth 8 корректно nodes=520696 (TT 1 МБ), мутант
+    // opponent_has_move=true даёт nodes=520668. score/best на этом FEN
+    // совпадают даже на depth 12, дискриминатор только nodes.
     {
         Position nmp_stale;
         CHECK(nmp_stale.set("2B4k/1q6/4Q1K1/8/8/8/8/8 b - - 0 1"));
         TranspositionTable tt_nmp_stale(1);
         SearchLimits nmp_stale_limits;
-        nmp_stale_limits.depth = 6;
+        nmp_stale_limits.depth = 8;
         std::atomic<bool> nmp_stale_stop{false};
         const SearchResult nmp_stale_res =
             search(nmp_stale, nmp_stale_limits, nmp_stale_stop, tt_nmp_stale);
-        CHECK(nmp_stale_res.depth == 6);
+        CHECK(nmp_stale_res.depth == 8);
         CHECK(nmp_stale_res.best == nmp_stale.move_from_uci("b7b1"));
         CHECK(nmp_stale_res.score == 0);
-        CHECK(nmp_stale_res.nodes == 36118);
+        CHECK(nmp_stale_res.nodes == 520696);
     }
 
     // Регрессия запрета второго null подряд: на этой позиции на глубине 8
     // узел сразу после null-хода дважды удовлетворяет условиям NMP
     // (depth>=3, не шах, static eval >= beta, непешечный материал), но
     // allow_null=false. Диагностический счётчик blocked_double_nulls > 0;
-    // при мутанте allow_null=false -> true счётчик равен 0, а score/nodes
-    // уходят (на текущем порядке ходов корректно: score 6, nodes 53393).
+    // при мутанте allow_null=false -> true он падает по nodes и
+    // blocked_double_nulls, а score == 6 совпадает (на текущем порядке
+    // ходов корректно: score 6, nodes 53393).
     {
         Position dn_pos;
         CHECK(dn_pos.set("2k3r1/pp3ppp/8/8/8/8/PP3PPP/2K3R1 w - - 0 1"));
@@ -2249,8 +2253,9 @@ void test_search() {
     {
         // C3: NMP-гард has_non_pawn_material. Позиция — только пешки и
         // короли (гарда нет, NMP запрещён корректно). На текущем порядке
-        // ходов корректно: score=-4/best=e1e2/nodes=6747; мутант без гарда
-        // даёт другие score/nodes.
+        // ходов корректно: score=-4/best=e1e2/nodes=6747. Мутанта ловит
+        // только nodes == 6747: score == -4 и best == e1e2 совпадают с
+        // корректными.
         Position pawn_pos;
         CHECK(pawn_pos.set("4k3/pppp4/8/8/8/8/PPPP4/4K3 w - - 0 1"));
         TranspositionTable tt_pawn_nmp(1);
@@ -2267,8 +2272,9 @@ void test_search() {
     {
         // C2+C4: одна позиция ловит оба гарда (rule50 92 base, после четырёх
         // тихих полуходов 96). На текущем порядке ходов корректно:
-        // 0/c1c6/15453; мутант futility-гарда rule50<100 и мутант
-        // NMP-гарда rule50<90 дают другие score/best/nodes.
+        // 0/c1c6/15453. Мутант futility-гарда rule50<100 падает по best и
+        // nodes (score=0 совпадает), мутант NMP-гарда rule50<90 падает по
+        // score, best и nodes.
         // Ходы играются на живой позиции, чтобы история повторений
         // совпала с фаззинговой (поиск читает history_states).
         Position fifty_pos;
@@ -2294,8 +2300,10 @@ void test_search() {
         // C1: futility-гард повторения (rep_it->second >= 2). История с
         // обратимыми циклами ладья/король: позиция в истории встречается
         // дважды+, и тихий futility-ход на глубине 1 в неё проверяем.
-        // На текущем порядке ходов: score=480, best=g1h1, nodes=2216;
-        // мутант без гарда даёт другие nodes.
+        // На depth 6 ветка гарда недостижима, поэтому глубина 6 ничего не
+        // различает; на depth 7 гард срабатывает 3 раза. На текущем порядке
+        // ходов корректно: score=480, best=g1h1, nodes=3890; мутант без
+        // гарда даёт nodes=3496 (score/best совпадают).
         Position rep_pos;
         CHECK(rep_pos.set("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"));
         for (const char* uci : {"b4b1", "c7c5", "b1g1", "h5h7", "g1c1", "h7h8", "c1g1", "h8h7",
@@ -2306,13 +2314,13 @@ void test_search() {
         }
         TranspositionTable tt_rep_guard(1);
         SearchLimits rep_limits;
-        rep_limits.depth = 6;
+        rep_limits.depth = 7;
         std::atomic<bool> rep_stop{false};
         const SearchResult rep_res = search(rep_pos, rep_limits, rep_stop, tt_rep_guard);
-        CHECK(rep_res.depth == 6);
+        CHECK(rep_res.depth == 7);
         CHECK(rep_res.score == 480);
         CHECK(rep_res.best == rep_pos.move_from_uci("g1h1"));
-        CHECK(rep_res.nodes == 2216);
+        CHECK(rep_res.nodes == 3890);
         CHECK(rep_res.best != MOVE_NONE && rep_pos.is_legal(rep_res.best));
     }
 
@@ -2367,8 +2375,8 @@ void test_search() {
     // Дискриминирующая регрессия aspiration fail-high: на этой позиции
     // на глубине 6 поиск выходит за search_beta и после re-search получает
     // score=358/best=c2c3/nodes=18842 (fail-high>=1, fail-low=0). Мутант,
-    // оставляющий только fail-low ветку, даёт fail_high=0 и другие
-    // score/nodes/best.
+    // оставляющий только fail-low ветку, падает по nodes == 18842 и
+    // aspiration_fail_high, а score == 358 и best == c2c3 совпадают.
     {
         Position asp_fh_pos;
         CHECK(asp_fh_pos.set("r1b1k2r/ppppqppp/2n5/4p3/2B1P3/5Q2/PPPP1PPP/RNB1K2R w KQkq - 4 7"));
