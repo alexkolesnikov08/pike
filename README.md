@@ -1,8 +1,10 @@
 # Pike — блиц-движок на C++20
 
+[![CI](https://github.com/alexkolesnikov08/pike/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/alexkolesnikov08/pike/actions/workflows/ci.yml)
+
 UCI-движок без внешних зависимостей. Упор на блиц, без привязки к одному контролю времени. Цель: 2300+ Elo в один поток — хорошо, 2550±50 — отлично.
 
-Статус: P0–P3 закрыты; следующий этап — P4 (сеть). P3 — таблица транспозиций (`Hash` 1..512 МБ), PVS, killers/history, NMP, futility, LMR, aspiration, check extension, time management soft/hard; PeSTO-оценка и quiescence. Сети и реранкера пока нет.
+Статус: P0–P3 закрыты (этапы разработки, не релизы; версия движка 0.1.0, теги не создавались); следующий этап — P4 (сеть). P3 — таблица транспозиций (`Hash` 1..512 МБ), PVS, killers/history, NMP, futility, LMR, aspiration, check extension, time management soft/hard; PeSTO-оценка и quiescence. Сети и реранкера пока нет.
 
 ## Результаты
 
@@ -23,6 +25,16 @@ P3 (`7904cf1`, после ревью и фикса tie-break) — поиск и 
 ```sh
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
+```
+
+То же через пресеты (`CMakePresets.json`):
+
+```sh
+cmake --preset release
+cmake --build --preset release
+ctest --preset release-fast      # быстрые тесты; release-slow — медленные perft
+cmake --preset asan && cmake --build --preset asan && ctest --preset asan-fast
+cmake --preset engine-only && cmake --build --preset engine-only
 ```
 
 Дефолтная конфигурация (`BUILD_TESTING=ON`) требует Python 3: smoke-тесты на нём. Сам движок Python не требует — только движок собирается так:
@@ -53,6 +65,9 @@ ctest --test-dir build --output-on-failure -L slow    # startpos d6, Kiwipete d5
 uv run tools/referee.py --engine ./build/pike --games 20 --jobs 4
 ```
 
+`uv` сам поднимает окружение с `python-chess`: зависимость и версия Python закреплены
+PEP 723-метаданными в начале `tools/referee.py`.
+
 Измерения силы и тактики (локальный `bench/`):
 
 ```sh
@@ -69,30 +84,28 @@ python3 tools/tactics.py run --engine-cmd ./build/pike --engine-name PikeNew \
 printf 'uci\nisready\nposition startpos\ngo movetime 100\nquit\n' | ./build/pike
 ```
 
-Команды: `uci`, `isready`, `position [startpos|fen ...] [moves ...]`, `go`, `stop`, `ponderhit`, `quit`, `perft N` (глубина 1..6), `d`, `bench`, `setoption name Hash value N` (1..512 МБ, по умолчанию 32), `ucinewgame` (очищает TT). `ucinewgame` во время поиска сначала останавливает поток поиска; `setoption name Hash value N` — только для валидной опции `Hash` (имя и значение 1..512): невалидная/чужая опция (например, `setoption name Hash value 999` или неизвестное имя) отклоняется без остановки поиска, и продолжающийся поиск не глушится.
-
-`go` понимает `wtime`, `btime`, `winc`, `binc`, `movetime`, `movestogo`, `depth`, `nodes`, `infinite`, `searchmoves <ходы...>` и `mate`. Эффективная глубина итераций ограничена 128 (`kMaxSearchDepth`, MAX_PLY). `searchmoves` реально ограничивает корневые ходы перечисленными легальными ходами; невалидный или пустой список — ошибка без запуска поиска, активный `infinite` при этом не останавливается. `mate` не поддерживается: предупреждение и обычный поиск без ограничения mate (fallback). Предупреждение `mate not supported` печатается только после успешной валидации `go` (невалидный `go mate ...` его не печатает и поиск не запускает). Единственный легальный корневой ход (с учётом `searchmoves`; в том числе ровно один ход на известном ничейном корне — терминальные корни с 0 ходов идут прежним путём одной итерации, но при истёкшем дедлайне (`go movetime 0` и т.п.) `check_limits()` прерывает цикл до negamax: info нет, может быть только `bestmove 0000`) играется сразу без поиска. Info-строка `depth 1 score cp 0 nodes 0` с pv из этого хода эмитится, только если к моменту shortcut не сработал внешний `stop` и не истёк дедлайн (`!check_limits()`); при истёкшем/нулевом лимите (`go movetime 0`, нулевой TM-бюджет) движок сразу отдаёт `bestmove` без info — как обычный поиск на истёкшем дедлайне. Time management: остаток и инкремент перед расчётом насыщаются 24 ч; `soft` проверяется между итерациями (новая итерация не стартует после 50% soft, кроме нестабильной прошлой итерации — `unstable_last_`, fail-low на корне или смена лучшего хода: тогда следующая стартует и при `elapsed > soft/2`, вплоть до hard; CONCEPT §6), `hard` — внутри поиска каждые 1024 узла, при `usable <= 2 мс` — `soft = hard = 0`; иначе `hard = min(max(3·base, 20 мс), floor(0.81·usable))` (подъём `soft` к 20 мс, но не выше hard, — CONCEPT §6); явный `movetime` идёт до своего дедлайна. Внутренний поиск учитывает явные временные лимиты и при `infinite` (например, `go ponder infinite ...` с лимитом после `ponderhit` завершается по лимиту и печатает `bestmove`), но plain `go infinite` (без `ponder`) по-прежнему печатает `bestmove` только после `stop` — обёртка ждёт `stop` даже после завершения внутреннего поиска по лимиту. Ponder не рекламируется опцией, но поддерживается минимально: `go ponder ...` открывает ponder-сессию и не запускает поиск до `ponderhit`/`stop`; после `ponderhit` идёт обычный поиск с лимитами (бюджет времени считается от `ponderhit`) и печатается `bestmove`; `go ponder infinite depth 1` после `ponderhit` завершается и печатает `bestmove`; `stop` до `ponderhit` отдаёт `bestmove`; `position`/`ucinewgame`/`quit`/новый `go` подавляют или заменяют ponder как раньше.
-
-Соглашение о ничьих: 50-ходовое правило трактуется как автоматическая ничья при `rule50 >= 100` (ход пешкой или взятие на 100-м полуходе игру не переоткрывают), но мат имеет приоритет. FIDE-вариант «ничья по заявлению» не моделируется.
-
-`bench` в P0 считает perft-набор. Подпись: `Nodes searched : 4900724`.
+Команды: `uci`, `isready`, `position [startpos|fen ...] [moves ...]`, `go`, `stop`, `ponderhit`, `quit`, `perft N` (глубина 1..6), `d`, `bench`, `setoption name Hash value N` (1..512 МБ, по умолчанию 32), `ucinewgame`. Полная спецификация — [`docs/UCI.md`](docs/UCI.md); семантика поиска и времени — [`CONCEPT.md`](CONCEPT.md) §6.
 
 ## Структура
 
 - `src/` — ядро и UCI.
 - `tests/` — unit/perft, дымовой UCI-тест и тесты измерительного протокола.
+- `docs/` — UCI-спецификация (`docs/UCI.md`) и история ревью (`docs/review-log.md`).
 - `training/` — правила и спецификация ML-экспериментов (P4+), отдельный Python-проект; сейчас только документы.
 - `tools/referee.py` — судья случайных партий.
 - `tools/measure.py`, `tools/validate_bench.py`, `tools/ladder.py`, `tools/tactics.py` — A/B, SPRT, калибровка стенда, `ladder-v1` и STS v6 guardrail.
-- `.github/workflows/ci.yml` — сборка, тесты, ASan/UBSan, clang-format.
+- `.github/workflows/ci.yml` — сборка, тесты, ASan/UBSan, clang-format, ruff; `.github/dependabot.yml` — ежемесячные обновления GitHub Actions.
 
 ## Документы
 
+- [AGENTS.md](AGENTS.md) — краткая памятка по командам, границам и правилам.
 - [CONCEPT.md](CONCEPT.md) — концепция.
 - [ROADMAP.md](ROADMAP.md) — фазы P0–P6 и гейты.
 - [METRICS.md](METRICS.md) — метрики и протоколы.
 - [COOKBOOKS.md](COOKBOOKS.md) — отложенные кукбуки.
+- [docs/UCI.md](docs/UCI.md) — спецификация UCI-команд и семантики поиска.
+- [docs/review-log.md](docs/review-log.md) — история циклов ревью.
 - [training/README.md](training/README.md) — правила ML-экспериментов; [training/SPEC.md](training/SPEC.md) — форматы манифеста, реестра артефактов и контракта сети.
 - [CHANGELOG.md](CHANGELOG.md) — изменения и bench-подписи.
 
-Лицензия: GPLv3, см. [LICENSE](LICENSE).
+Лицензия: GPL-3.0-or-later (GNU GPL v3 или любая более поздняя версия), см. [LICENSE](LICENSE).
