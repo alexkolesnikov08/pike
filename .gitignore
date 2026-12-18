@@ -51,3 +51,4 @@ config.json
 
 # Локальные артефакты
 weights.txt
+reports/
