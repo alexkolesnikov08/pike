@@ -587,7 +587,6 @@ void test_soft_gate() {
                 }
             },
             [&] { return fake_ms; });
-        CHECK(res.aspiration_fail_low >= 1);
         CHECK(res.depth == 7);
         CHECK(info_count == 7);
     }
@@ -623,7 +622,6 @@ void test_soft_gate() {
                 }
             },
             [&] { return fake_ms; });
-        CHECK(res.aspiration_fail_low == 0);
         CHECK(res.depth == 3);
         CHECK(info_count == 3);
         CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
@@ -655,7 +653,6 @@ void test_soft_gate() {
                 }
             },
             [&] { return fake_ms; });
-        CHECK(res.aspiration_fail_low >= 1);
         CHECK(res.depth == 7);
         CHECK(info_count == 7);
     }
@@ -2092,10 +2089,8 @@ void test_search() {
     // Регрессия запрета второго null подряд: на этой позиции на глубине 8
     // узел сразу после null-хода дважды удовлетворяет условиям NMP
     // (depth>=3, не шах, static eval >= beta, непешечный материал), но
-    // allow_null=false. Диагностический счётчик blocked_double_nulls > 0;
-    // при мутанте allow_null=false -> true он падает по nodes и
-    // blocked_double_nulls, а score == 6 совпадает (на текущем порядке
-    // ходов корректно: score 6, nodes 53393).
+    // allow_null=false. При мутанте allow_null=false -> true меняются nodes
+    // (корректно 53393), score == 6 совпадает.
     {
         Position dn_pos;
         CHECK(dn_pos.set("2k3r1/pp3ppp/8/8/8/8/PP3PPP/2K3R1 w - - 0 1"));
@@ -2107,7 +2102,6 @@ void test_search() {
         CHECK(dn_res.depth == 8);
         CHECK(dn_res.score == 6);
         CHECK(dn_res.nodes == 53393);
-        CHECK(dn_res.blocked_double_nulls >= 1);
     }
 
     // TT: корневая запись EXACT с корректным best/rule50, дочерние записи
@@ -2379,9 +2373,8 @@ void test_search() {
 
     // Дискриминирующая регрессия aspiration: на этой позиции поиск с окном
     // ±25 на глубине >= 5 на текущем порядке ходов даёт
-    // score=42/nodes=7672/fail-low>=1/fail-high=0; при отключённом
-    // aspiration мутант оставляет fail_low=0 и другие nodes/score.
-    // Стартовая позиция из блока выше такого различия не даёт.
+    // score=42/nodes=7672; при отключённом aspiration мутант даёт другие
+    // nodes/score. Стартовая позиция из блока выше такого различия не даёт.
     {
         Position asp2_pos;
         CHECK(asp2_pos.set("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"));
@@ -2393,15 +2386,13 @@ void test_search() {
         CHECK(asp2_res.depth == 6);
         CHECK(asp2_res.score == 42);
         CHECK(asp2_res.nodes == 7672);
-        CHECK(asp2_res.aspiration_fail_low >= 1);
-        CHECK(asp2_res.aspiration_fail_high == 0);
     }
 
     // Дискриминирующая регрессия aspiration fail-high: на этой позиции
     // на глубине 6 поиск выходит за search_beta и после re-search получает
-    // score=358/best=c2c3/nodes=18842 (fail-high>=1, fail-low=0). Мутант,
-    // оставляющий только fail-low ветку, падает по nodes == 18842 и
-    // aspiration_fail_high, а score == 358 и best == c2c3 совпадают.
+    // score=358/best=c2c3/nodes=18842. Мутант, оставляющий только
+    // fail-low ветку, падает по nodes == 18842, а score == 358 и
+    // best == c2c3 совпадают.
     {
         Position asp_fh_pos;
         CHECK(asp_fh_pos.set("r1b1k2r/ppppqppp/2n5/4p3/2B1P3/5Q2/PPPP1PPP/RNB1K2R w KQkq - 4 7"));
@@ -2413,8 +2404,6 @@ void test_search() {
         CHECK(asp_fh_res.depth == 6);
         CHECK(asp_fh_res.score == 358);
         CHECK(asp_fh_res.nodes == 18842);
-        CHECK(asp_fh_res.aspiration_fail_high >= 1);
-        CHECK(asp_fh_res.aspiration_fail_low == 0);
         CHECK(asp_fh_res.best == asp_fh_pos.move_from_uci("c2c3"));
         CHECK(asp_fh_res.best != MOVE_NONE && asp_fh_pos.is_legal(asp_fh_res.best));
     }

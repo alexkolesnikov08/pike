@@ -215,9 +215,6 @@ class Searcher {
                     (score >= search_beta && search_beta < INF)) {
                     if (score <= search_alpha) {
                         root_fail_low = true;
-                        ++aspiration_fail_low_;
-                    } else {
-                        ++aspiration_fail_high_;
                     }
                     if (std::abs(score) > MATE - MAX_PLY) {
                         search_alpha = -INF;
@@ -284,9 +281,6 @@ class Searcher {
         }
 
         result.nodes = nodes_;
-        result.blocked_double_nulls = blocked_double_nulls_;
-        result.aspiration_fail_low = aspiration_fail_low_;
-        result.aspiration_fail_high = aspiration_fail_high_;
         return result;
     }
 
@@ -807,17 +801,6 @@ class Searcher {
                 null_score < MATE - MAX_PLY) {
                 return null_score;
             }
-        } else if (!allow_null && !in_check && ply > 0 && depth >= 3 && beta < MATE - MAX_PLY &&
-                   pos_.rule50() < 90 && has_non_pawn_material(pos_.side_to_move()) &&
-                   get_static_eval() >= beta && has_legal_move()) {
-            // Диагностика: условия NMP выполнены на узле сразу после
-            // null-хода, но второй null подряд запрещён инвариантом выше.
-            // has_legal_move() — как в обычной NMP-ветке выше: при
-            // отсутствии легальных ходов (пат) счётчик не увеличиваем.
-            // Сейчас единственный вызов с allow_null=false идёт после
-            // проверки opponent_has_move, так что этот гард защитный.
-            // Поведение поиска здесь не меняется (дальше идут реальные ходы).
-            ++blocked_double_nulls_;
         }
 
         // Futility только на не-PV узлах; перед пропуском тихого хода
@@ -1017,9 +1000,6 @@ class Searcher {
     long long hard_ms_ = -1;
     int root_depth_ = 1;
     std::uint64_t nodes_ = 0;
-    int blocked_double_nulls_ = 0;
-    int aspiration_fail_low_ = 0;
-    int aspiration_fail_high_ = 0;
     bool stopped_ = false;
     bool unstable_last_ = false;
     Key rep_context_ = 0;

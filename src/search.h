@@ -39,14 +39,6 @@ struct SearchResult {
     int score = 0;
     int depth = 0;
     std::uint64_t nodes = 0;
-    // Диагностика регрессий NMP: узлы после null-хода, где условия null move
-    // были выполнены, но второй null подряд запрещён (allow_null=false).
-    // При разрешённом двойном null счётчик остаётся нулевым.
-    int blocked_double_nulls = 0;
-    // Диагностика aspiration на корне: число re-search после fail-low /
-    // fail-high выхода из окна ±25 на глубине >= 5.
-    int aspiration_fail_low = 0;
-    int aspiration_fail_high = 0;
 };
 
 using SearchInfoCallback = std::function<void(const SearchInfo&)>;
