@@ -108,7 +108,7 @@
 - [nnue-pytorch (official, не glinscott)](https://github.com/official-stockfish/nnue-pytorch) — тренер, smoke на 1M.
 - [binpack spec](https://github.com/official-stockfish/Stockfish/blob/tools/docs/binpack.md) — stem 32 байта: score/ply/result/move.
 - [Kai Chung zero-bootstrap](https://kaichung.dev/blog/posts/zero-bootstrap-nnue) — дисциплина SPRT.
-- Пайплайн: SF19 depth12, smoke 10–50M, рабочий 200M–1B, epoch ~100M. Источники UHO/DFRC + self-play, затем retrain на Lc0-mix. Фильтры skipping, TB-rescore. Val отдельный. Архитектура HalfKA `768x2→256x2→32→1`. Loss WDL с lambda. QA255/QB64/SCALE400. C-инференс scalar, сверка на 100 FEN. NEON после accept.
+- Пайплайн: SF19 depth12, smoke 10–50M, рабочий 200M–1B, epoch ~100M. Источники UHO/DFRC + self-play, затем retrain на Lc0-mix. Фильтры skipping, TB-rescore. Val отдельный. Порядок: плоский MLP по доске (baseline) → HalfKA `768x2→256x2→32→1` (вторая сеть/reference) → свёртки → свёртки + channel attention (SE/CBAM). Loss WDL с lambda. QA255/QB64/SCALE400. C-инференс scalar, сверка на 100 FEN. NEON после accept.
 - Внешний guardrail: ChessBench test + puzzles.csv. Масштаб: test80 binpacks как референс.
 - Не тратить время: HalfKP/buckets сразу, свой парсер с нуля, миллиарды на старте, NEON сразу, policy/time-aware в первой сети.
 
