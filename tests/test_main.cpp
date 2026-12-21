@@ -961,7 +961,7 @@ void test_known_draw_pv() {
         CHECK(res.score == 0);
         CHECK(last.pv.empty());
     }
-    // Shortcut единственного хода не меняется: PV уже содержит ход.
+    // Одиночный ход: PV уже содержит ход, оценка настоящая (depth 1).
     {
         Position p;
         CHECK(p.set("7k/8/8/8/8/8/6q1/7K w - - 0 1"));
@@ -980,7 +980,7 @@ void test_known_draw_pv() {
         });
         CHECK(got_info);
         CHECK(res.best == expected);
-        CHECK(res.nodes == 0);
+        CHECK(res.nodes > 0);
         CHECK(last.pv.size() == 1 && last.pv[0] == expected);
     }
 }
@@ -1551,8 +1551,8 @@ void test_search() {
         CHECK(tt_sm_pos.set("4k3/8/8/8/3Q4/8/1p6/n3K3 w - - 0 1"));
         const Move e1e2 = tt_sm_pos.move_from_uci("e1e2");
         CHECK(e1e2 != MOVE_NONE && tt_sm_pos.is_legal(e1e2));
-        // Минимум два разрешённых хода: иначе shortcut единственного
-        // хода вернёт результат до negamax и тест пройдёт даже при
+        // Минимум два разрешённых хода: при одном разрешённом ход
+        // ограничивается одной итерацией depth 1 и тест пройдёт даже при
         // снятом guard записи корня в TT.
         const Move d4b2 = tt_sm_pos.move_from_uci("d4b2");
         CHECK(d4b2 != MOVE_NONE && tt_sm_pos.is_legal(d4b2));
@@ -1686,9 +1686,10 @@ void test_search() {
         }
     }
 
-    // Shortcut 13-го цикла: ровно один легальный корневой ход играется
-    // сразу (CONCEPT.md «Одиночный ход играем сразу»), без итеративного
-    // поиска — go movetime 3000 на такой позиции не тратит 3 с.
+    // Одиночный ход 13-го цикла: ровно один легальный корневой ход
+    // (CONCEPT.md «Одиночный ход играем сразу») не тратит бюджет на
+    // итеративное углубление (depth 1), но получает честную оценку
+    // depth 1 с матом/терминалом и quiescence, а не выдуманный cp 0.
     {
         Position single;
         CHECK(single.set("7k/8/8/8/8/8/6q1/7K w - - 0 1"));
@@ -1728,12 +1729,12 @@ void test_search() {
                                                 std::chrono::steady_clock::now() - single_start)
                                                 .count();
         CHECK(single_res.best == expected);
-        CHECK(single_res.nodes == 0); // явный индикатор shortcut
-        CHECK(single_res.score == 0);
+        CHECK(single_res.nodes > 0);
+        CHECK(single_res.score == 0); // Kxg2 -> K vs K, честная ничья
         CHECK(single_res.depth == 1);
         CHECK(single_elapsed_ms < 1000);
         CHECK(single_info_count == 1);
-        CHECK(single_last.nodes == 0);
+        CHECK(single_last.nodes > 0);
         CHECK(single_last.pv.size() == 1 && single_last.pv[0] == expected);
 
         // searchmoves с ровно одним разрешённым ходом — тоже shortcut,
@@ -1754,14 +1755,37 @@ void test_search() {
                                             std::chrono::steady_clock::now() - sm_start)
                                             .count();
         CHECK(sm_single_res.best == e2e4);
-        CHECK(sm_single_res.nodes == 0);
+        CHECK(sm_single_res.nodes > 0);
+        CHECK(sm_single_res.depth == 1);
         CHECK(sm_elapsed_ms < 1000);
 
+        // Одиночный ход, ставящий мат: оценка обязана быть матом, а не cp 0.
+        {
+            Position mate_single;
+            CHECK(mate_single.set("7k/8/6K1/8/8/8/8/1Q6 w - - 0 1"));
+            const Move b1b8 = mate_single.move_from_uci("b1b8");
+            CHECK(b1b8 != MOVE_NONE && mate_single.is_legal(b1b8));
+            TranspositionTable tt_mate_single(1);
+            SearchLimits mate_single_limits;
+            mate_single_limits.depth = 4;
+            mate_single_limits.searchmoves = {b1b8};
+            std::atomic<bool> mate_single_stop{false};
+            SearchInfo mate_single_last;
+            const SearchResult mate_single_res =
+                search(mate_single, mate_single_limits, mate_single_stop, tt_mate_single,
+                       [&](const SearchInfo& info) { mate_single_last = info; });
+            CHECK(mate_single_res.best == b1b8);
+            CHECK(mate_single_res.score == 30999);
+            CHECK(mate_single_res.depth == 1);
+            CHECK(mate_single_res.nodes > 0);
+            CHECK(mate_single_last.score == 30999);
+            CHECK(mate_single_last.pv.size() == 1 && mate_single_last.pv[0] == b1b8);
+        }
+
         // Дедупликация searchmoves: {m, m} — всё ещё ровно один разрешённый
-        // ход, shortcut обязан сработать (nodes==0, depth==1, одна info с pv
-        // из этого хода), несмотря на depth=4 в лимитах. Мутант без
-        // дедупликации в first_legal_moves считает дубли отдельными ходами,
-        // shortcut не срабатывает, и поиск идёт на глубину 4 (nodes>0).
+        // ход, поиск ограничен depth 1 (одна info с pv из этого хода),
+        // несмотря на depth=4 в лимитах. Мутант без дедупликации в
+        // first_legal_moves считает дубли отдельными ходами и идёт на depth 4.
         {
             TranspositionTable tt_dup(1);
             SearchLimits dup_limits;
@@ -1776,10 +1800,10 @@ void test_search() {
                     ++dup_info_count;
                 });
             CHECK(dup_res.best == e2e4);
-            CHECK(dup_res.nodes == 0);
+            CHECK(dup_res.nodes > 0);
             CHECK(dup_res.depth == 1);
             CHECK(dup_info_count == 1);
-            CHECK(dup_last.depth == 1 && dup_last.nodes == 0);
+            CHECK(dup_last.depth == 1 && dup_last.nodes > 0);
             CHECK(dup_last.pv.size() == 1 && dup_last.pv[0] == e2e4);
         }
         // Контроль: дубли плюс второй различный ход — shortcut уже не
@@ -1810,9 +1834,9 @@ void test_search() {
         CHECK(many_res.best != MOVE_NONE);
         CHECK(many.is_legal(many_res.best));
 
-        // Известная ничья (rule50=100) с ровно одним ходом: тот же
-        // shortcut (nodes 0, score 0, depth 1, одна info с pv хода),
-        // как обещает CONCEPT.md; терминальные корни не затрагиваются.
+        // Известная ничья (rule50=100) с ровно одним ходом: одна итерация
+        // depth 1, честный score 0 и одна info с pv хода; терминальные
+        // корни не затрагиваются.
         Position draw_single;
         CHECK(draw_single.set("7k/8/8/8/8/8/6q1/7K w - - 100 1"));
         const Move draw_expected = draw_single.move_from_uci("h1g2");
@@ -1830,11 +1854,11 @@ void test_search() {
                        ++draw_single_info_count;
                    });
         CHECK(draw_single_res.best == draw_expected);
-        CHECK(draw_single_res.nodes == 0);
+        CHECK(draw_single_res.nodes > 0);
         CHECK(draw_single_res.score == 0);
         CHECK(draw_single_res.depth == 1);
         CHECK(draw_single_info_count == 1);
-        CHECK(draw_single_last.nodes == 0 && draw_single_last.score == 0);
+        CHECK(draw_single_last.nodes > 0 && draw_single_last.score == 0);
         CHECK(draw_single_last.depth == 1);
         CHECK(draw_single_last.pv.size() == 1 && draw_single_last.pv[0] == draw_expected);
 
@@ -1852,9 +1876,9 @@ void test_search() {
         CHECK(stopped_single_res.best == expected);
         CHECK(stopped_single_info_count == 0);
 
-        // Shortcut при истёкшем дедлайне (movetime 0, без внешнего stop):
-        // info не эмитится — только проверка внешнего stop в shortcut
-        // пропустила бы строку (мутант !check_limits() -> stop-only).
+        // Одиночный ход при истёкшем дедлайне (movetime 0, без внешнего
+        // stop): check_limits прерывает цикл до negamax — info не эмитится,
+        // depth остаётся 0, только bestmove.
         TranspositionTable tt_deadline_single(1);
         SearchLimits deadline_single_limits;
         deadline_single_limits.movetime = 0;
@@ -1867,7 +1891,7 @@ void test_search() {
         CHECK(deadline_single_res.best == expected);
         CHECK(single.is_legal(deadline_single_res.best));
         CHECK(deadline_single_res.nodes == 0);
-        CHECK(deadline_single_res.depth == 1);
+        CHECK(deadline_single_res.depth == 0);
         CHECK(deadline_single_res.score == 0);
         CHECK(deadline_single_info_count == 0);
     }

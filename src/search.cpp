@@ -170,38 +170,17 @@ class Searcher {
         // (negamax на корне вернёт нейтральный 0), без flood по глубинам.
         const bool root_no_allowed = fallback == MOVE_NONE && actual_has_legal;
         const bool root_single_iteration = root_terminal || root_known_draw || root_no_allowed;
-        if (root_single_iteration) {
+        // Одиночный легальный корневой ход (с учётом searchmoves): не тратим
+        // бюджет времени на итеративное углубление, но всё равно считаем
+        // честную оценку depth 1 (включая мат/терминал и quiescence), а не
+        // выдуманный cp 0. Терминальные корни (0 ходов) и известные ничейные
+        // корни с одним ходом идут тем же путём с одной итерацией.
+        const bool single_root_move = root_moves.count == 1;
+        if (root_single_iteration || single_root_move) {
             max_depth = std::min(max_depth, 1);
         }
         SearchResult result;
         result.best = fallback;
-
-        // Shortcut одиночного хода (CONCEPT.md): ровно один легальный
-        // корневой ход (с учётом searchmoves) играет сразу, без
-        // итеративного поиска — иначе go movetime 3000 на такой позиции
-        // тратил бы все 3 с. Терминальные корни (0 ходов) сюда не
-        // попадают по count==1; известные ничейные корни с одним ходом
-        // попадают на общих основаниях (score 0 для ничьей корректен).
-        // nodes=0 — явный индикатор shortcut; depth=1 вместе с одной
-        // info-строкой (pv из этого хода) сохраняет формат UCI-вывода.
-        // Если поиск уже остановлен снаружи (подавление ponder командами
-        // position/ucinewgame/setoption/perft/quit ставит stop_), info
-        // не эмитим: вызывающая обёртка сама решает про bestmove.
-        if (root_moves.count == 1) {
-            result.score = 0;
-            result.depth = 1;
-            result.nodes = 0;
-            if (on_info_ && !check_limits()) {
-                SearchInfo info;
-                info.depth = 1;
-                info.score = 0;
-                info.nodes = 0;
-                info.time_ms = static_cast<int>(elapsed_ms());
-                info.pv.push_back(fallback);
-                on_info_(info);
-            }
-            return result;
-        }
 
         int prev_score = 0;
         for (int depth = 1; depth <= max_depth; ++depth) {

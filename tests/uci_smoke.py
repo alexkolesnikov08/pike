@@ -4086,26 +4086,50 @@ def main() -> int:
                                 single_legal.append(_cand)
         assert single_legal == ["h1g2"], single_legal
 
-        # Обычный go movetime 1000: shortcut отдаёт info depth 1
-        # (score cp 0, nodes 0, pv h1g2) и bestmove быстро, без поиска.
+        # Обычный go movetime 1000: одиночный ход считается честно на
+        # depth 1 (nodes > 0) и bestmove отдаётся быстро, без углубления.
+        # Kxg2 оставляет K vs K, поэтому score cp 0 здесь настоящий.
         engine.send(f"position fen {single_fen}")
         started = time.perf_counter()
         engine.send("go movetime 1000")
         line, single_seen = engine.wait_line(
-            bestmove_predicate, 2.0, "bestmove single-move shortcut"
+            bestmove_predicate, 2.0, "bestmove single-move depth 1"
         )
         single_elapsed_ms = (time.perf_counter() - started) * 1000.0
         assert line == "bestmove h1g2", line
         assert single_elapsed_ms < 1000.0, (
-            f"single shortcut too slow: {single_elapsed_ms:.1f} ms"
+            f"single-move search too slow: {single_elapsed_ms:.1f} ms"
         )
         single_infos = [s for s in single_seen if s.startswith("info depth ")]
         assert len(single_infos) == 1, single_seen
         assert "score cp 0" in single_infos[0], single_infos
-        assert "nodes 0" in single_infos[0], single_infos
+        assert "nodes 0" not in single_infos[0], single_infos
         assert validate_info_depth_line(single_infos[0]) == ["h1g2"], single_infos
-        assert_pvs_legal_for_fen(single_fen, single_seen, "single shortcut")
+        assert_pvs_legal_for_fen(single_fen, single_seen, "single move depth 1")
         assert_legal_bestmove(engine, line)
+        engine.assert_no_extra_bestmove(0.02)
+
+        # Одиночный ход, ставящий мат (через searchmoves): оценка — mate 1,
+        # а не выдуманный cp 0; глубина ограничена одной итерацией.
+        mate_single_fen = "7k/8/6K1/8/8/8/8/1Q6 w - - 0 1"
+        engine.send(f"position fen {mate_single_fen}")
+        engine.send("go searchmoves b1b8 depth 4")
+        line, mate_single_seen = engine.wait_line(
+            bestmove_predicate, 2.0, "bestmove single-move mate"
+        )
+        assert line == "bestmove b1b8", (line, mate_single_seen)
+        mate_single_infos = [
+            s for s in mate_single_seen if s.startswith("info depth ")
+        ]
+        assert len(mate_single_infos) == 1, mate_single_seen
+        assert "depth 1 score mate 1" in mate_single_infos[0], mate_single_infos
+        assert "nodes 0" not in mate_single_infos[0], mate_single_infos
+        assert validate_info_depth_line(mate_single_infos[0]) == ["b1b8"], (
+            mate_single_infos
+        )
+        assert_pvs_legal_for_fen(
+            mate_single_fen, mate_single_seen, "single-move mate depth 1"
+        )
         engine.assert_no_extra_bestmove(0.02)
 
         # Shortcut при истёкшем дедлайне: go movetime 0 на одноходовой
