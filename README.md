@@ -105,7 +105,7 @@ printf 'uci\nisready\nposition startpos\ngo movetime 100\nquit\n' | ./build/pike
 - [COOKBOOKS.md](COOKBOOKS.md) — отложенные кукбуки.
 - [docs/UCI.md](docs/UCI.md) — спецификация UCI-команд и семантики поиска.
 - [docs/review-log.md](docs/review-log.md) — история циклов ревью.
-- [docs/research/openbench.md](docs/research/openbench.md) — оценка применимости OpenBench; [docs/research/kaggle-cpu.md](docs/research/kaggle-cpu.md) — CPU Kaggle против локального Mac.
+- [docs/research/openbench.md](docs/research/openbench.md) — оценка применимости OpenBench; [docs/research/kaggle-cpu.md](docs/research/kaggle-cpu.md) — CPU Kaggle против локального Mac; [docs/research/incremental-cnn.md](docs/research/incremental-cnn.md) — идея инкрементального CNN-оценщика для P4.
 - [training/README.md](training/README.md) — правила ML-экспериментов; [training/SPEC.md](training/SPEC.md) — форматы манифеста, реестра артефактов и контракта сети.
 - [CHANGELOG.md](CHANGELOG.md) — изменения и bench-подписи.
 
