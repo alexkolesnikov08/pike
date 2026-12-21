@@ -1570,7 +1570,7 @@ def test_tactics_compare_move_legality() -> None:
             assert compare(pa, pb) == 0, tag
 
 
-def test_r20_tactics_1() -> None:
+def test_tactics_parse_epd_illegal_start_move() -> None:
 
     start_fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -"
 
@@ -1615,7 +1615,7 @@ def test_r20_tactics_1() -> None:
             assert len(tactics.parse_epd(path)) == 1, name
 
 
-def test_r20_tactics_2() -> None:
+def test_tactics_worker_illegal_bestmove() -> None:
     import shlex
 
     start_fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -"
@@ -1668,7 +1668,7 @@ def test_r20_tactics_2() -> None:
             direct.close()
 
 
-def test_r20_tactics_3() -> None:
+def test_tactics_compare_payload_control_chars() -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         Path(tmp)
@@ -1703,7 +1703,7 @@ def test_r20_tactics_3() -> None:
                 raise AssertionError(f"engine_name={bad_name!r} должен отвергаться")
 
 
-def test_r21_tactics_1() -> None:
+def test_tactics_parse_epd_six_field_counters() -> None:
 
     start_fen4 = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -"
 
@@ -1748,35 +1748,7 @@ def test_r21_tactics_1() -> None:
         assert pos_bm6["bestmove"] == "e2e4", pos_bm6
 
 
-def test_r22_tactics_1() -> None:
-
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        # --- tactics.parse_epd: шестипольные счётчики (R21) целы ---
-        start_fen4 = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -"
-        epd_path = root / "r22_epd_6field.epd"
-        epd_path.write_text(f'{start_fen4} 7 42 ; c9 "e2e4";\n', encoding="utf-8")
-        assert tactics.parse_epd(epd_path)[0]["fen"].endswith(" 7 42")
-        for tag, line in (
-            ("xyz", f'{start_fen4} xyz abc ; c9 "e2e4";'),
-            ("five", f'{start_fen4} 7 ; c9 "e2e4";'),
-            ("seven", f'{start_fen4} 7 42 extra ; c9 "e2e4";'),
-        ):
-            bad_epd = root / f"r22_epd_bad_{tag}.epd"
-            bad_epd.write_text(line + "\n", encoding="utf-8")
-            try:
-                tactics.parse_epd(bad_epd)
-            except ValueError as exc:
-                assert f"{bad_epd}:1:" in str(exc), exc
-            else:
-                raise AssertionError(f"EPD {tag} должен отвергаться")
-        bm_epd = root / "r22_epd_bm.epd"
-        bm_epd.write_text(f"{start_fen4} 3 9 bm e2e4 ;\n", encoding="utf-8")
-        bm_pos = tactics.parse_epd(bm_epd)[0]
-        assert bm_pos["fen"].endswith(" 3 9") and bm_pos["bestmove"] == "e2e4", bm_pos
-
-
-def test_r23_tactics_1() -> None:
+def test_tactics_parse_epd_quotes_and_duplicate_ops() -> None:
     import argparse
 
     start_fen4 = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -"
@@ -1857,7 +1829,7 @@ def test_r23_tactics_1() -> None:
             assert not bad_out.exists(), (overrides, bad_out)
 
 
-def test_r24_tactics_1() -> None:
+def test_tactics_parse_epd_empty_and_duplicate_ops() -> None:
 
     start_fen4 = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -"
 
@@ -1910,7 +1882,7 @@ def test_r24_tactics_1() -> None:
             assert len(tactics.parse_epd(tactics.DEFAULT_SUITE)) == 1188
 
 
-def test_r24_tactics_2() -> None:
+def test_tactics_timeout_strict() -> None:
     import argparse
 
     start_fen4 = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -"
@@ -1921,6 +1893,7 @@ def test_r24_tactics_2() -> None:
         tiny_suite = root / "r24_tiny.epd"
         tiny_suite.write_text(f'{start_fen4} ; c9 "e2e4";\n', encoding="utf-8")
         tiny_sha = measure.sha256_file(tiny_suite)
+
         def tactics_run_args(out_path: Path, **overrides):
             values = dict(
                 engine_name="Pike", engine_cmd="./engine", engine_args="",
@@ -1930,45 +1903,65 @@ def test_r24_tactics_2() -> None:
             )
             values.update(overrides)
             return argparse.Namespace(**values)
+
         def expect_tactics_value_error(tag: str, **overrides) -> str:
             bad_out = root / f"r24_tactics_{tag}"
             try:
                 tactics.cmd_run(tactics_run_args(bad_out, **overrides))
             except TypeError as exc:
-                raise AssertionError(f"tactics cmd_run {overrides}: TypeError вместо ValueError: {exc}") from exc
+                raise AssertionError(
+                    f"tactics cmd_run {overrides}: TypeError вместо ValueError: {exc}"
+                ) from exc
             except ValueError as exc:
                 assert not bad_out.exists(), (overrides, bad_out)
                 return str(exc)
             raise AssertionError(f"tactics cmd_run с {overrides} должен падать")
 
-        # --- 8. tactics timeout strict ---
-        bad_timeouts = [True, False, "10", None, [1], float("nan"), float("inf"), 0, -1]
+        huge_int = 10**400
+        bad_timeouts = [huge_int, True, False, "10", None, [1], float("nan"), float("inf"), 0, -1]
         for bad_timeout in bad_timeouts:
             try:
                 tactics._validate_timeout(bad_timeout)
+            except OverflowError as exc:
+                raise AssertionError(
+                    f"timeout={bad_timeout!r}: OverflowError вместо ValueError"
+                ) from exc
+            except TypeError as exc:
+                raise AssertionError(
+                    f"timeout={bad_timeout!r}: TypeError вместо ValueError"
+                ) from exc
             except ValueError as exc:
                 assert "timeout" in str(exc), exc
             else:
                 raise AssertionError(f"timeout={bad_timeout!r} должен отвергаться")
             try:
-                tactics.WorkerEngine("./nonexistent-engine-r24", "", [], bad_timeout)  # type: ignore[arg-type]
+                tactics.WorkerEngine(
+                    "./nonexistent-engine-r24", "", [], bad_timeout  # type: ignore[arg-type]
+                )
             except ValueError as exc:
                 assert "timeout" in str(exc), exc
             else:
-                raise AssertionError(f"WorkerEngine timeout={bad_timeout!r} должен отвергаться")
+                raise AssertionError(
+                    f"WorkerEngine timeout={bad_timeout!r} должен отвергаться"
+                )
         assert tactics._validate_timeout(10) == 10.0
         assert tactics._validate_timeout(2.5) == 2.5
-        for i, bad_timeout in enumerate((True, "10", None, float("nan"), 0, -1)):
+        for i, bad_timeout in enumerate(
+            (huge_int, True, "10", None, float("nan"), 0, -1)
+        ):
             msg = expect_tactics_value_error(f"timeout_{i}", timeout=bad_timeout)
             assert "timeout" in msg, msg
         worker_pos = {"index": "1", "id": "r24", "fen": start_fen6, "bestmove": "e2e4"}
-        worker_res = tactics.run_worker(
-            [worker_pos], "./nonexistent-engine-r24", "", [], 100, "10"  # type: ignore[arg-type]
-        )
-        assert worker_res[0]["solved"] is False and "timeout" in worker_res[0]["error"], worker_res
+        for timeout_value in ("10", huge_int):
+            worker_res = tactics.run_worker(
+                [worker_pos], "./nonexistent-engine-r24", "", [], 100,
+                timeout_value,  # type: ignore[arg-type]
+            )
+            assert worker_res[0]["solved"] is False, worker_res
+            assert "timeout" in worker_res[0]["error"], worker_res
 
 
-def test_r24_tactics_3() -> None:
+def test_tactics_invalid_utf8_fast_error() -> None:
     import time
 
     start_fen4 = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -"
@@ -2011,7 +2004,7 @@ def test_r24_tactics_3() -> None:
         assert "UnicodeDecodeError" in utf_error or "decode" in utf_error or "ошибка вывода" in utf_error, utf_error
 
 
-def test_r25_tactics_1() -> None:
+def test_tactics_parse_epd_segments_tokens_ids() -> None:
     import argparse
 
     start_fen4 = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -"
@@ -2141,66 +2134,7 @@ def test_r25_tactics_1() -> None:
         )
 
 
-def test_r25_tactics_2() -> None:
-    import argparse
-
-    start_fen4 = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -"
-    start_fen6 = start_fen4 + " 0 1"
-
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        tiny_suite = root / "r25_tiny.epd"
-        tiny_suite.write_text(f'{start_fen4} ; c9 "e2e4";\n', encoding="utf-8")
-        tiny_sha = measure.sha256_file(tiny_suite)
-        def tactics_run_args(out_path: Path, **overrides):
-            values = dict(
-                engine_name="Pike", engine_cmd="./engine", engine_args="",
-                engine_opt=[], timeout=10.0, movetime_ms=100,
-                suite=str(tiny_suite), sha256=tiny_sha,
-                jobs=1, out_dir=str(out_path), allow_small=True,
-            )
-            values.update(overrides)
-            return argparse.Namespace(**values)
-        def expect_tactics_value_error(tag: str, **overrides) -> str:
-            bad_out = root / f"r25_tactics_{tag}"
-            try:
-                tactics.cmd_run(tactics_run_args(bad_out, **overrides))
-            except TypeError as exc:
-                raise AssertionError(f"tactics cmd_run {overrides}: TypeError вместо ValueError: {exc}") from exc
-            except ValueError as exc:
-                assert not bad_out.exists(), (overrides, bad_out)
-                return str(exc)
-            raise AssertionError(f"tactics cmd_run с {overrides} должен падать")
-
-        # --- 7. tactics timeout: огромный int -> ValueError с timeout ---
-        huge_int = 10**400
-        for bad_timeout in (huge_int, True, "10", None, float("nan"), float("inf"), 0, -1):
-            try:
-                tactics._validate_timeout(bad_timeout)
-            except OverflowError as exc:
-                raise AssertionError(f"timeout={bad_timeout!r}: OverflowError вместо ValueError") from exc
-            except TypeError as exc:
-                raise AssertionError(f"timeout={bad_timeout!r}: TypeError вместо ValueError") from exc
-            except ValueError as exc:
-                assert "timeout" in str(exc), exc
-            else:
-                raise AssertionError(f"timeout={bad_timeout!r} должен отвергаться")
-            try:
-                tactics.WorkerEngine("./nonexistent-engine-r25", "", [], bad_timeout)  # type: ignore[arg-type]
-            except ValueError as exc:
-                assert "timeout" in str(exc), exc
-            else:
-                raise AssertionError(f"WorkerEngine timeout={bad_timeout!r} должен отвергаться")
-        msg = expect_tactics_value_error("timeout_huge", timeout=huge_int)
-        assert "timeout" in msg, msg
-        worker_pos = {"index": "1", "id": "r25", "fen": start_fen6, "bestmove": "e2e4"}
-        worker_res = tactics.run_worker(
-            [worker_pos], "./nonexistent-engine-r25", "", [], 100, huge_int  # type: ignore[arg-type]
-        )
-        assert worker_res[0]["solved"] is False and "timeout" in worker_res[0]["error"], worker_res
-
-
-def test_r25_tactics_3() -> None:
+def test_tactics_compare_score_huge_header() -> None:
     import argparse
     import contextlib
     import io
@@ -2266,7 +2200,7 @@ def test_r25_tactics_3() -> None:
             raise AssertionError("cmd_compare с score=10**400 должен падать")
 
 
-def test_r25_tactics_4() -> None:
+def test_tactics_worker_bestmove_delimiters() -> None:
     import shlex
     import time
 
@@ -2337,7 +2271,7 @@ def test_r25_tactics_4() -> None:
             bare_engine.close()
 
 
-def test_r26_tactics_1() -> None:
+def test_tactics_worker_leading_whitespace_bestmove() -> None:
     import shlex
     import time
 
@@ -2419,7 +2353,7 @@ for line in sys.stdin:
                 engine.close()
 
 
-def test_r27_tactics_1() -> None:
+def test_tactics_movetime_outdir_epd_bom_info_string() -> None:
     import argparse
     import contextlib
     import io
@@ -2702,7 +2636,7 @@ def test_r27_tactics_1() -> None:
         assert len(first_positions) == 1 and first_positions[0]["id"] == "first", first_positions
 
 
-def test_r28_tactics_1() -> None:
+def test_tactics_compare_movetime_upper_bound() -> None:
 
     start_fen4 = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -"
     start_fen6 = start_fen4 + " 0 1"
@@ -2757,22 +2691,20 @@ def main() -> int:
     test_tactics_cmd_compare_rejects_errors()
     test_tactics_worker_info_string_error()
     test_tactics_compare_move_legality()
-    test_r20_tactics_1()
-    test_r20_tactics_2()
-    test_r20_tactics_3()
-    test_r21_tactics_1()
-    test_r22_tactics_1()
-    test_r23_tactics_1()
-    test_r24_tactics_1()
-    test_r24_tactics_2()
-    test_r24_tactics_3()
-    test_r25_tactics_1()
-    test_r25_tactics_2()
-    test_r25_tactics_3()
-    test_r25_tactics_4()
-    test_r26_tactics_1()
-    test_r27_tactics_1()
-    test_r28_tactics_1()
+    test_tactics_parse_epd_illegal_start_move()
+    test_tactics_worker_illegal_bestmove()
+    test_tactics_compare_payload_control_chars()
+    test_tactics_parse_epd_six_field_counters()
+    test_tactics_parse_epd_quotes_and_duplicate_ops()
+    test_tactics_parse_epd_empty_and_duplicate_ops()
+    test_tactics_timeout_strict()
+    test_tactics_invalid_utf8_fast_error()
+    test_tactics_parse_epd_segments_tokens_ids()
+    test_tactics_compare_score_huge_header()
+    test_tactics_worker_bestmove_delimiters()
+    test_tactics_worker_leading_whitespace_bestmove()
+    test_tactics_movetime_outdir_epd_bom_info_string()
+    test_tactics_compare_movetime_upper_bound()
     print("tactics smoke ok")
     return 0
 

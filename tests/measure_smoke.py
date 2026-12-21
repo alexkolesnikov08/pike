@@ -2616,7 +2616,7 @@ def test_movetext_result_mismatch() -> None:
         ), res_star["validation"]["errors"]
 
 
-def test_r21_measure_1() -> None:
+def test_parse_pgn_eval_midline() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         # --- measure.parse_pgn: %eval в середине строки не режет ходы,
@@ -2663,7 +2663,7 @@ def test_r21_measure_1() -> None:
         assert mid_res["valid_pairs"] == 1, mid_res
 
 
-def test_r21_measure_2() -> None:
+def test_fastchess_summary_ascii_numbers() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         Path(tmp)
         # --- measure.parse_fastchess_summary: только ASCII-числа;
@@ -2727,7 +2727,7 @@ def test_r21_measure_2() -> None:
         assert plus_inf["nonfinite_tokens"]["nelo"] == "inf", plus_inf
 
 
-def test_r21_measure_3() -> None:
+def test_fen_pair_key_halfmove() -> None:
     start_fen4 = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -"
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -2746,7 +2746,7 @@ def test_r21_measure_3() -> None:
         )
 
 
-def test_r21_measure_4() -> None:
+def test_run_measurement_forged_nonfinite_tokens() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         # --- measure.run_measurement: подделанные nonfinite-токены -> VOID ---
@@ -2856,7 +2856,7 @@ def test_r21_measure_4() -> None:
         assert legit_boundary["ok"] and legit_boundary["verdict"] == "A_LOWER_UNBOUNDED", legit_boundary["checks"]
 
 
-def test_r21_measure_5() -> None:
+def test_segment_tag_block_large() -> None:
     import time
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -2952,7 +2952,7 @@ def test_r21_measure_5() -> None:
         assert len(one_header) == 1, one_header
 
 
-def test_r22_measure_1() -> None:
+def test_run_measurement_fastchess_exec_checks() -> None:
     calib_profile = measure.resolve_profile("calibration")
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -3012,7 +3012,7 @@ def test_r22_measure_1() -> None:
         assert not (nonempty_out / "manifest.json").exists(), list(nonempty_out.iterdir())
 
 
-def test_r22_measure_2() -> None:
+def test_run_measurement_strict_numeric_args() -> None:
     calib_profile = measure.resolve_profile("calibration")
     sprt_params = {"elo0": 0.0, "elo1": 10.0, "alpha": 0.05, "beta": 0.05}
 
@@ -3079,7 +3079,7 @@ def test_r22_measure_2() -> None:
             assert not valid_out.exists(), valid_out
 
 
-def test_r22_measure_3() -> None:
+def test_los_zero_variance_half_score() -> None:
     calib_profile = measure.resolve_profile("calibration")
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -3128,7 +3128,7 @@ def test_r22_measure_3() -> None:
             )
 
 
-def test_r23_measure_1() -> None:
+def test_segment_tag_block_no_length_cap() -> None:
     import random
     import time
 
@@ -3230,7 +3230,7 @@ def test_r23_measure_1() -> None:
                 assert partition_score(got) == brute_best(block), (block, got)
 
 
-def test_r23_measure_2() -> None:
+def test_fastchess_summary_derived_fields_parse() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         Path(tmp)
         # --- measure derived-поля: parse-only ---
@@ -3289,7 +3289,7 @@ def test_r23_measure_2() -> None:
         assert not ok_llr_frac.get("invalid_fields"), ok_llr_frac
 
 
-def test_r23_measure_3() -> None:
+def test_fastchess_summary_derived_fields_forged_void() -> None:
     import re
 
     penta65 = measure.penta_stats({"LL": 0, "LD": 0, "WL": 7, "DD": 0, "WD": 0, "WW": 3})
@@ -3418,7 +3418,7 @@ def test_r23_measure_3() -> None:
         expect_void("ww-points-pct", ww_lines, "fastchess_points_percent_match", pgn_text=ww_pgn, pairs=1)
 
 
-def test_r23_measure_4() -> None:
+def test_sprt_strict_value_error_before_outdir() -> None:
     calib_profile = measure.resolve_profile("calibration")
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -3470,7 +3470,7 @@ def test_r23_measure_4() -> None:
             expect_measure_value_error(f"sprt_{i}", sprt=bad_sprt)
 
 
-def test_r23_measure_5() -> None:
+def test_engine_name_and_spec_validation() -> None:
     calib_profile = measure.resolve_profile("calibration")
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -3556,7 +3556,7 @@ def test_r23_measure_5() -> None:
         )
 
 
-def test_r24_measure_1() -> None:
+def test_llr_fraction_rounding_and_forgery() -> None:
     penta65 = measure.penta_stats({"LL": 0, "LD": 0, "WL": 7, "DD": 0, "WD": 0, "WW": 3})
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -3675,7 +3675,7 @@ def test_r24_measure_1() -> None:
         assert fraction_ok(coarse_ok) is True, coarse_ok
 
 
-def test_r24_measure_2() -> None:
+def test_sprt_huge_int_value_error() -> None:
     calib_profile = measure.resolve_profile("calibration")
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -3740,23 +3740,25 @@ def test_r24_measure_2() -> None:
         expect_measure_value_error("sprt_huge_beta", sprt=dict(good_sprt, beta=huge_int))
 
 
-def test_r25_measure_1() -> None:
+def test_llr_signed_zero_percent() -> None:
     penta65 = measure.penta_stats({"LL": 0, "LD": 0, "WL": 7, "DD": 0, "WD": 0, "WW": 3})
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        # --- 1. measure LLR: знаковый ноль по сырому токену ---
-        # Фактические интервалы: -0.00 -> [-0.1704, 0], 0.00 -> [0, 0.1704]
-        # (плюс полшага 0.05 на печать процента), поэтому -0.1%/+0.1% на
-        # своей ветви проходят, а противоположный знак — нет.
+        # LLR signed zero: знак процента сверяется по сырому токену.
         for line in (
+            "LLR: -0.00 (+0.0%) (-2.94, 2.94) [0.00, 10.00]",
+            "LLR: 0.00 (-0.0%) (-2.94, 2.94) [0.00, 10.00]",
             "LLR: -0.00 (+0.1%) (-2.94, 2.94) [0.00, 10.00]",
             "LLR: 0.00 (-0.1%) (-2.94, 2.94) [0.00, 10.00]",
+            "LLR: 0.28 (50.0%) (-2.94, 2.94) [0.00, 10.00]",
         ):
             assert fraction_ok(measure.parse_fastchess_summary(line + "\n")) is False, line
         for line in (
             "LLR: -0.00 (-0.1%) (-2.94, 2.94) [0.00, 10.00]",
             "LLR: -0.00 (-0.0%) (-2.94, 2.94) [0.00, 10.00]",
+            "LLR: 0.00 (+0.0%) (-2.94, 2.94) [0.00, 10.00]",
+            "LLR: 0.00 (0.0%) (-2.94, 2.94) [0.00, 10.00]",
             "LLR: 0.00 (+0.1%) (-2.94, 2.94) [0.00, 10.00]",
             "LLR: 2.63 (89.2%) (-2.94, 2.94) [0.00, 10.00]",
             "LLR: -2.95 (-100.1%) (-2.94, 2.94) [0.00, 10.00]",
@@ -3775,6 +3777,8 @@ def test_r25_measure_1() -> None:
         )
 
         for tag, llr_line in (
+            ("llr-negzero-poszero", "LLR: -0.00 (+0.0%) (-2.94, 2.94) [0.00, 10.00]"),
+            ("llr-poszero-negzero", "LLR: 0.00 (-0.0%) (-2.94, 2.94) [0.00, 10.00]"),
             ("llr-negzero-posfrac", "LLR: -0.00 (+0.1%) (-2.94, 2.94) [0.00, 10.00]"),
             ("llr-poszero-negfrac", "LLR: 0.00 (-0.1%) (-2.94, 2.94) [0.00, 10.00]"),
         ):
@@ -3791,7 +3795,7 @@ def test_r25_measure_1() -> None:
         assert ok_fixed["ok"] and ok_fixed["verdict"] == "A_HIGHER", ok_fixed["checks"]
 
 
-def test_r25_measure_2() -> None:
+def test_fastchess_execute_only_permissions() -> None:
     import json
     import os
 
@@ -3832,7 +3836,7 @@ def test_r25_measure_2() -> None:
             assert xo_manifest["fastchess"]["sha256"] is None, xo_manifest["fastchess"]
 
 
-def test_r25_measure_3() -> None:
+def test_pgn_bom_handling() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         # --- 4. PGN BOM: двойной, склейка, внутри значения тега ---
@@ -3858,7 +3862,7 @@ def test_r25_measure_3() -> None:
         assert len(games) == 1 and games[0]["white"] == "A\ufeffB", games
 
 
-def test_r25_measure_4() -> None:
+def test_relative_book_resolved_path() -> None:
     import json
     import os
 
@@ -3914,7 +3918,7 @@ def test_r25_measure_4() -> None:
         assert rel_profile["book"]["path"] == "book.pgn", rel_profile
 
 
-def test_r26_measure_1() -> None:
+def test_cli_engine_args_strict() -> None:
     import argparse
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -3981,47 +3985,7 @@ def test_r26_measure_1() -> None:
             assert not bad_out.exists(), bad_out
 
 
-def test_r26_measure_2() -> None:
-    penta65 = measure.penta_stats({"LL": 0, "LD": 0, "WL": 7, "DD": 0, "WD": 0, "WW": 3})
-
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        # --- 3. LLR signed zero percent: parse/range + run_measurement ---
-        for line in (
-            "LLR: -0.00 (+0.0%) (-2.94, 2.94) [0.00, 10.00]",
-            "LLR: 0.00 (-0.0%) (-2.94, 2.94) [0.00, 10.00]",
-            "LLR: -0.00 (+0.1%) (-2.94, 2.94) [0.00, 10.00]",
-            "LLR: 0.00 (-0.1%) (-2.94, 2.94) [0.00, 10.00]",
-            "LLR: 0.28 (50.0%) (-2.94, 2.94) [0.00, 10.00]",
-        ):
-            assert fraction_ok(measure.parse_fastchess_summary(line + "\n")) is False, line
-        for line in (
-            "LLR: -0.00 (-0.0%) (-2.94, 2.94) [0.00, 10.00]",
-            "LLR: 0.00 (+0.0%) (-2.94, 2.94) [0.00, 10.00]",
-            "LLR: 0.00 (0.0%) (-2.94, 2.94) [0.00, 10.00]",
-            "LLR: 2.63 (89.2%) (-2.94, 2.94) [0.00, 10.00]",
-            "LLR: -2.95 (-100.1%) (-2.94, 2.94) [0.00, 10.00]",
-            "LLR: -0.18 (-6.0%) (-2.94, 2.94) [0.00, 10.00]",
-        ):
-            assert fraction_ok(measure.parse_fastchess_summary(line + "\n")) is True, line
-        neg_range = measure._llr_fraction_allowed_range(-0.0, "-0.00", -2.94, "-2.94", 2.94, "2.94")
-        pos_range = measure._llr_fraction_allowed_range(0.0, "0.00", -2.94, "-2.94", 2.94, "2.94")
-        assert neg_range is not None and neg_range[1] <= 0.0, neg_range
-        assert pos_range is not None and pos_range[0] >= 0.0, pos_range
-        for tag, llr_line in (
-            ("llr-negzero-poszero", "LLR: -0.00 (+0.0%) (-2.94, 2.94) [0.00, 10.00]"),
-            ("llr-poszero-negzero", "LLR: 0.00 (-0.0%) (-2.94, 2.94) [0.00, 10.00]"),
-        ):
-            forged = run_log_case(
-                root,
-                tag,
-                _p65_log_lines(penta65, include_llr=True, llr_line_override=llr_line),
-            )
-            assert forged["verdict"] == "VOID" and not forged["ok"], (tag, forged["checks"])
-            assert "fastchess_llr_fraction_match" in failed_names(forged), (tag, forged["checks"])
-
-
-def test_r27_measure_1() -> None:
+def test_bytes_pathlike_engine_specs() -> None:
     import argparse
     import json
     import math
@@ -4173,7 +4137,7 @@ def test_r27_measure_1() -> None:
         assert abs(ordinary["elo"] - 107.54) < 0.1, ordinary
 
 
-def test_r28_measure_1() -> None:
+def test_optional_paths_falsy_rejected() -> None:
     import argparse
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -4202,7 +4166,7 @@ def test_r28_measure_1() -> None:
                 raise AssertionError(f"cmd_analyze json={bad!r} должен отвергаться")
 
 
-def test_r28_measure_2() -> None:
+def test_fastchess_identity_types() -> None:
     import os
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -4224,7 +4188,7 @@ def test_r28_measure_2() -> None:
                 raise AssertionError(f"fastchess_identity({bad!r}) должен давать ValueError")
 
 
-def test_r28_measure_3() -> None:
+def test_penta_stats_huge_counters() -> None:
     import math
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -4243,7 +4207,7 @@ def test_r28_measure_3() -> None:
             raise AssertionError("sprt_llr с огромными непредставимыми счётчиками должен давать ValueError")
 
 
-def test_r28_measure_4() -> None:
+def test_parse_pgn_glued_bom() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         # --- parse_pgn: склейка двух PGN без \n и BOM второго ---
@@ -4263,7 +4227,7 @@ def test_r28_measure_4() -> None:
             assert all(g["plies"] >= 4 for g in games), (name, games)
 
 
-def test_r28_measure_5() -> None:
+def test_python_wrapper_spaces_in_path() -> None:
     import subprocess
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -4314,33 +4278,32 @@ def main() -> int:
     test_summary_parser_tail_tokens()
     test_run_measurement_zero_variance()
     test_movetext_result_mismatch()
-    test_r21_measure_1()
-    test_r21_measure_2()
-    test_r21_measure_3()
-    test_r21_measure_4()
-    test_r21_measure_5()
-    test_r22_measure_1()
-    test_r22_measure_2()
-    test_r22_measure_3()
-    test_r23_measure_1()
-    test_r23_measure_2()
-    test_r23_measure_3()
-    test_r23_measure_4()
-    test_r23_measure_5()
-    test_r24_measure_1()
-    test_r24_measure_2()
-    test_r25_measure_1()
-    test_r25_measure_2()
-    test_r25_measure_3()
-    test_r25_measure_4()
-    test_r26_measure_1()
-    test_r26_measure_2()
-    test_r27_measure_1()
-    test_r28_measure_1()
-    test_r28_measure_2()
-    test_r28_measure_3()
-    test_r28_measure_4()
-    test_r28_measure_5()
+    test_parse_pgn_eval_midline()
+    test_fastchess_summary_ascii_numbers()
+    test_fen_pair_key_halfmove()
+    test_run_measurement_forged_nonfinite_tokens()
+    test_segment_tag_block_large()
+    test_run_measurement_fastchess_exec_checks()
+    test_run_measurement_strict_numeric_args()
+    test_los_zero_variance_half_score()
+    test_segment_tag_block_no_length_cap()
+    test_fastchess_summary_derived_fields_parse()
+    test_fastchess_summary_derived_fields_forged_void()
+    test_sprt_strict_value_error_before_outdir()
+    test_engine_name_and_spec_validation()
+    test_llr_fraction_rounding_and_forgery()
+    test_sprt_huge_int_value_error()
+    test_llr_signed_zero_percent()
+    test_fastchess_execute_only_permissions()
+    test_pgn_bom_handling()
+    test_relative_book_resolved_path()
+    test_cli_engine_args_strict()
+    test_bytes_pathlike_engine_specs()
+    test_optional_paths_falsy_rejected()
+    test_fastchess_identity_types()
+    test_penta_stats_huge_counters()
+    test_parse_pgn_glued_bom()
+    test_python_wrapper_spaces_in_path()
     print("measure smoke ok")
     return 0
 

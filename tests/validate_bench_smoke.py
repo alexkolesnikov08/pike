@@ -368,7 +368,7 @@ def test_validate_bench_repeat_seed_guard() -> None:
             assert (senpai_skip_work / "validation.md").is_file(), suffix
 
 
-def test_r25_validate_bench_1() -> None:
+def test_validate_bench_skip_senpai_bool_and_timeout() -> None:
     import contextlib
     import io
     from types import SimpleNamespace
@@ -433,7 +433,7 @@ def test_r25_validate_bench_1() -> None:
         assert absent_work_ns_rc == 2
 
 
-def test_r27_validate_bench_1() -> None:
+def test_validate_bench_fake_pairs_and_paths() -> None:
     import contextlib
     import io
     import os
@@ -574,8 +574,8 @@ def test_r27_validate_bench_1() -> None:
 def main() -> int:
     test_validate_bench_fake_pairs()
     test_validate_bench_repeat_seed_guard()
-    test_r25_validate_bench_1()
-    test_r27_validate_bench_1()
+    test_validate_bench_skip_senpai_bool_and_timeout()
+    test_validate_bench_fake_pairs_and_paths()
     print("validate bench smoke ok")
     return 0
 

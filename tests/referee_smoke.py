@@ -106,7 +106,7 @@ def test_referee_info_string_error() -> None:
         assert "ok" in proc.stdout, proc.stdout
 
 
-def test_r21_referee_1() -> None:
+def test_referee_bestmove_wait_movetime_plus_timeout() -> None:
     import os
     import subprocess
 
@@ -210,7 +210,7 @@ def test_r21_referee_1() -> None:
         assert "ok" in proc.stdout, proc.stdout
 
 
-def test_r22_referee_1() -> None:
+def test_referee_parse_bestmove_strict() -> None:
     import os
     import subprocess
 
@@ -327,7 +327,7 @@ def test_r22_referee_1() -> None:
         assert "ok" in proc.stdout, proc.stdout
 
 
-def test_r23_referee_1() -> None:
+def test_referee_ponder_legality_and_eof_code() -> None:
     import os
     import subprocess
 
@@ -453,7 +453,7 @@ def test_r23_referee_1() -> None:
         assert "ok" in proc.stdout, proc.stdout
 
 
-def test_r24_referee_1() -> None:
+def test_referee_castling_aliases_utf8_eof() -> None:
     import os
     import subprocess
 
@@ -634,7 +634,7 @@ def test_r24_referee_1() -> None:
         assert eof_marker.is_file(), "EOF fake обязан был создать marker после close(1)"
 
 
-def test_r25_referee_1() -> None:
+def test_referee_bestmove_tab_and_garbage() -> None:
     import os
     import subprocess
 
@@ -773,7 +773,7 @@ def test_r25_referee_1() -> None:
         assert "r25 referee ok" in proc.stdout, proc.stdout
 
 
-def test_r26_referee_1() -> None:
+def test_referee_leading_whitespace_bestmove() -> None:
     import os
     import subprocess
 
@@ -912,7 +912,7 @@ class Board:
         assert "r26 referee ok" in proc.stdout, proc.stdout
 
 
-def test_r27_referee_1() -> None:
+def test_referee_movetime_and_info_string() -> None:
     import os
     import subprocess
 
@@ -1084,13 +1084,13 @@ class Board:
 def main() -> int:
     test_referee_timeout_nonfinite_cli()
     test_referee_info_string_error()
-    test_r21_referee_1()
-    test_r22_referee_1()
-    test_r23_referee_1()
-    test_r24_referee_1()
-    test_r25_referee_1()
-    test_r26_referee_1()
-    test_r27_referee_1()
+    test_referee_bestmove_wait_movetime_plus_timeout()
+    test_referee_parse_bestmove_strict()
+    test_referee_ponder_legality_and_eof_code()
+    test_referee_castling_aliases_utf8_eof()
+    test_referee_bestmove_tab_and_garbage()
+    test_referee_leading_whitespace_bestmove()
+    test_referee_movetime_and_info_string()
     print("referee smoke ok")
     return 0
 

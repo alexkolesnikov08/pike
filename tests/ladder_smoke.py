@@ -1300,7 +1300,7 @@ def test_ladder_missing_tools_precheck() -> None:
                 assert not work_dir.exists(), (label, case, work_dir)
 
 
-def test_r20_ladder_1() -> None:
+def test_ladder_anchor_control_chars() -> None:
     import csv as csv_module
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -1332,7 +1332,7 @@ def test_r20_ladder_1() -> None:
         assert slash_rows[0]["name"] == "../anchor", slash_rows
 
 
-def test_r20_ladder_2() -> None:
+def test_ladder_safe_match_dir_names() -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         Path(tmp)
@@ -1360,7 +1360,7 @@ def test_r20_ladder_2() -> None:
             assert safe == ladder._safe_match_dir_name(raw), (raw, safe)
 
 
-def test_r20_ladder_3() -> None:
+def test_ladder_nonexec_tools_fail_before_workdir() -> None:
     import argparse
     import csv as csv_module
     from unittest import mock
@@ -1451,7 +1451,7 @@ def test_r20_ladder_3() -> None:
         ordo.chmod(0o755)
 
 
-def test_r20_ladder_4() -> None:
+def test_ladder_match_dir_engine_name_traversal() -> None:
     import argparse
     import contextlib
     import csv as csv_module
@@ -1596,7 +1596,7 @@ def test_r20_ladder_4() -> None:
         assert result["matches"][0]["match"] == "Target-vs-../anchor", result
 
 
-def test_r21_ladder_1() -> None:
+def test_ladder_match_dir_injective_and_length() -> None:
     import argparse
     import contextlib
     import csv as csv_module
@@ -1796,7 +1796,7 @@ def test_r21_ladder_1() -> None:
             assert not work_dir.exists(), work_dir
 
 
-def test_r21_ladder_2() -> None:
+def test_ladder_ordo_csv_bom() -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -1842,7 +1842,7 @@ def test_r21_ladder_2() -> None:
             raise AssertionError("BOM ordo.csv без POINTS должен отвергаться")
 
 
-def test_r22_ladder_1() -> None:
+def test_ladder_match_dir_hash_injective() -> None:
     import argparse
     import contextlib
     import csv as csv_module
@@ -1959,7 +1959,7 @@ def test_r22_ladder_1() -> None:
             assert (parent / name).is_dir(), name
 
 
-def test_r22_ladder_2() -> None:
+def test_ladder_ordo_non_ascii_numbers() -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -2020,7 +2020,7 @@ def test_r22_ladder_2() -> None:
         assert valid_ratings["Target"]["played"] == 2, valid_ratings
 
 
-def test_r23_ladder_1() -> None:
+def test_ladder_cmd_validation_before_workdir_and_ordo_sum() -> None:
     import argparse
     import csv as csv_module
     from unittest import mock
@@ -2140,7 +2140,7 @@ def test_r23_ladder_1() -> None:
             raise AssertionError("несуммируемый ordo.csv должен отвергаться")
 
 
-def test_r24_ladder_1() -> None:
+def test_ladder_declared_elo_strict() -> None:
     import csv as csv_module
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -2183,7 +2183,7 @@ def test_r24_ladder_1() -> None:
             assert rows[0]["declared_elo_value"] == expected, (token, rows)
 
 
-def test_r24_ladder_2() -> None:
+def test_ladder_ordo_tolerance_large_pool() -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -2240,7 +2240,7 @@ def test_r24_ladder_2() -> None:
                 raise AssertionError(f"Ordo сумма +{first_points - 1.0} должна отвергаться")
 
 
-def test_r25_ladder_1() -> None:
+def test_ladder_huge_numbers_fail_closed() -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         Path(tmp)
@@ -2304,7 +2304,7 @@ def test_r25_ladder_1() -> None:
                 raise AssertionError(f"spec_from_row[{bi}] должен отвергаться: {bad_row!r}")
 
 
-def test_r27_ladder_1() -> None:
+def test_ladder_run_ordo_huge_numbers_and_bom() -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -2416,19 +2416,19 @@ def main() -> int:
     test_ladder_anchor_rating_mismatch_fail_closed()
     test_ladder_work_dir_file_and_ordo_columns()
     test_ladder_missing_tools_precheck()
-    test_r20_ladder_1()
-    test_r20_ladder_2()
-    test_r20_ladder_3()
-    test_r20_ladder_4()
-    test_r21_ladder_1()
-    test_r21_ladder_2()
-    test_r22_ladder_1()
-    test_r22_ladder_2()
-    test_r23_ladder_1()
-    test_r24_ladder_1()
-    test_r24_ladder_2()
-    test_r25_ladder_1()
-    test_r27_ladder_1()
+    test_ladder_anchor_control_chars()
+    test_ladder_safe_match_dir_names()
+    test_ladder_nonexec_tools_fail_before_workdir()
+    test_ladder_match_dir_engine_name_traversal()
+    test_ladder_match_dir_injective_and_length()
+    test_ladder_ordo_csv_bom()
+    test_ladder_match_dir_hash_injective()
+    test_ladder_ordo_non_ascii_numbers()
+    test_ladder_cmd_validation_before_workdir_and_ordo_sum()
+    test_ladder_declared_elo_strict()
+    test_ladder_ordo_tolerance_large_pool()
+    test_ladder_huge_numbers_fail_closed()
+    test_ladder_run_ordo_huge_numbers_and_bom()
     print("ladder smoke ok")
     return 0
 

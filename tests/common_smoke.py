@@ -138,7 +138,7 @@ def test_empty_engine_names_rejected() -> None:
             assert not work_dir.exists(), (tag, work_dir)
 
 
-def test_r21_common_1() -> None:
+def test_validate_engine_name_and_compare_payload() -> None:
     import argparse
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -226,7 +226,7 @@ def test_r21_common_1() -> None:
                 raise AssertionError(f"compare payload с engine_name={bad_name!r} должен падать")
 
 
-def test_r21_common_2() -> None:
+def test_optional_paths_non_strings_value_error() -> None:
     import argparse
     import contextlib
     import csv as csv_module
@@ -425,7 +425,7 @@ def test_r21_common_2() -> None:
         assert not (root / "r21_main_out").exists()
 
 
-def test_r22_common_1() -> None:
+def test_ladder_and_tactics_strict_numeric_args() -> None:
     import argparse
     import csv as csv_module
     from unittest import mock
@@ -529,7 +529,7 @@ def test_r22_common_1() -> None:
         assert not valid_out.exists(), valid_out
 
 
-def test_r24_common_1() -> None:
+def test_engine_spec_args_quotes_all_tools() -> None:
     import argparse
     import csv as csv_module
     from unittest import mock
@@ -668,7 +668,7 @@ def test_r24_common_1() -> None:
             assert "args" in msg, msg
 
 
-def test_r24_common_2() -> None:
+def test_engine_opts_adapters_reject_strings() -> None:
     import argparse
     import csv as csv_module
     from unittest import mock
@@ -835,7 +835,7 @@ def test_r24_common_2() -> None:
         ]
 
 
-def test_r25_common_1() -> None:
+def test_engine_spec_control_chars_all_tools() -> None:
     import argparse
     import csv as csv_module
     from unittest import mock
@@ -966,7 +966,7 @@ def test_r25_common_1() -> None:
             expect_tactics_value_error(f"ctrl_{ci}", **overrides)
 
 
-def test_r25_common_2() -> None:
+def test_engine_args_adapters_strict() -> None:
     import argparse
     import csv as csv_module
     from types import SimpleNamespace
@@ -1056,7 +1056,7 @@ def test_r25_common_2() -> None:
             expect_tactics_value_error(f"engineargs_{ai}", engine_args=bad_args)
 
 
-def test_r26_common_1() -> None:
+def test_pathlike_cmd_serialization_all_tools() -> None:
     import argparse
     import contextlib
     import csv as csv_module
@@ -1171,14 +1171,14 @@ def test_r26_common_1() -> None:
 
 def main() -> int:
     test_empty_engine_names_rejected()
-    test_r21_common_1()
-    test_r21_common_2()
-    test_r22_common_1()
-    test_r24_common_1()
-    test_r24_common_2()
-    test_r25_common_1()
-    test_r25_common_2()
-    test_r26_common_1()
+    test_validate_engine_name_and_compare_payload()
+    test_optional_paths_non_strings_value_error()
+    test_ladder_and_tactics_strict_numeric_args()
+    test_engine_spec_args_quotes_all_tools()
+    test_engine_opts_adapters_reject_strings()
+    test_engine_spec_control_chars_all_tools()
+    test_engine_args_adapters_strict()
+    test_pathlike_cmd_serialization_all_tools()
     print("common smoke ok")
     return 0
 
