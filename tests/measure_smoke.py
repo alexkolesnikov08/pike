@@ -5319,7 +5319,7 @@ def test_summary_parser_tail_tokens() -> None:
 def test_run_measurement_zero_variance() -> None:
     # Легитимная нулевая дисперсия: fastchess печатает nan/inf для
     # LOS/nElo, а Elo±0 конечен. Раньше это ложно давало VOID.
-    def run_case(root: Path, tag: str, pgn_text: str, log_lines: list[str]):
+    def run_case(root: Path, tag: str, pgn_text: str, log_lines: list[str], *, pairs: int = 5):
         fake = _fake_fastchess_script(root, f"fake-{tag}", pgn_text, log_lines)
         return measure.run_measurement(
             a=measure.EngineSpec(name="A", cmd="./a"),
@@ -5327,7 +5327,7 @@ def test_run_measurement_zero_variance() -> None:
             profile_name="calibration",
             profile=measure.resolve_profile("calibration"),
             mode="fixed",
-            pairs=5,
+            pairs=pairs,
             max_pairs=None,
             sprt=None,
             fastchess=fake,
@@ -5357,6 +5357,20 @@ def test_run_measurement_zero_variance() -> None:
             str(r), "B", "A", "1/2-1/2", "1. e2e4 e7e5 g1f3 b8c6 1/2-1/2"
         )
         for r in range(1, 6)
+    )
+    # 18 пар WW + 2 пары WD: 38 побед, 2 ничьи, 0 поражений. WL=DD=0,
+    # поэтому fastchess печатает WL/DD Ratio: -nan (0/0).
+    ww_wd_pgn = "".join(
+        make_game(str(r), "A", "B", "1-0") + make_game(str(r), "B", "A", "0-1")
+        for r in range(1, 19)
+    ) + "".join(
+        make_game_with_moves(
+            str(r), "A", "B", "1-0", "1. e2e4 e7e5 g1f3 b8c6 1-0"
+        )
+        + make_game_with_moves(
+            str(r), "B", "A", "1/2-1/2", "1. e2e4 e7e5 g1f3 b8c6 1/2-1/2"
+        )
+        for r in range(19, 21)
     )
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -5414,6 +5428,36 @@ def test_run_measurement_zero_variance() -> None:
         assert wd["ok"], wd["checks"]
         assert wd["verdict"] == "A_HIGHER", wd
         assert not [c for c in wd["checks"] if not c["ok"]], wd["checks"]
+
+        # 100% побед с ничьими: WL=DD=0 -> fastchess печатает -nan.
+        # Знак NaN не должен давать ложный VOID, но подмена на inf/число ловится.
+        ww_wd_lines = [
+            "Results of A vs B:",
+            "Elo: 636.43 +/- nan, nElo: 1555.94 +/- 107.67",
+            "LOS: 100.00 %, DrawRatio: 0.00 %",
+            "Games: 40, Wins: 38, Losses: 0, Draws: 2, Points: 39.0 (97.50 %)",
+            "Ptnml(0-2): [0, 0, 0, 2, 18], WL/DD Ratio: -nan",
+        ]
+        parsed_neg_nan = measure.parse_fastchess_summary(ww_wd_lines[-1] + "\n")
+        assert parsed_neg_nan.get("wl_dd_ratio") is None, parsed_neg_nan
+        assert (parsed_neg_nan.get("nonfinite_tokens") or {}).get("wl_dd_ratio") == "-nan", (
+            parsed_neg_nan
+        )
+        assert not parsed_neg_nan.get("invalid_fields"), parsed_neg_nan
+        ww_wd = run_case(root, "ww-wd-neg-nan", ww_wd_pgn, ww_wd_lines, pairs=20)
+        assert ww_wd["ok"], ww_wd["checks"]
+        assert ww_wd["verdict"] == "A_HIGHER", ww_wd
+        assert not [c for c in ww_wd["checks"] if not c["ok"]], ww_wd["checks"]
+
+        for tag, bad_token in (("wldd-inf", "inf"), ("wldd-number", "1.00")):
+            bad_lines = [
+                line.replace("WL/DD Ratio: -nan", f"WL/DD Ratio: {bad_token}")
+                for line in ww_wd_lines
+            ]
+            bad = run_case(root, tag, ww_wd_pgn, bad_lines, pairs=20)
+            assert bad["verdict"] == "VOID" and not bad["ok"], (tag, bad["checks"])
+            failed = {c["name"] for c in bad["checks"] if not c["ok"]}
+            assert "fastchess_wl_dd_ratio_match" in failed, (tag, bad["checks"])
 
 
 def test_movetext_result_mismatch() -> None:

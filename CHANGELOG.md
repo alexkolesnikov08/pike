@@ -32,6 +32,7 @@
 - CMake: при включённом `BUILD_TESTING` Python 3 для smoke-тестов теперь `REQUIRED`; только движок без Python собирается с `-DBUILD_TESTING=OFF` (см. `README.md`). Обновлены тесты и документация.
 
 ### Исправлено
+- `tools/measure.py`: знак NaN в nonfinite-токенах fastchess (`-nan`/`+nan`) нормализуется к `nan`, поэтому вырожденный `WL/DD Ratio` 0/0 больше не даёт ложный `VOID`; различение `nan`/`±inf` сохранено, регрессия добавлена в `tests/measure_smoke.py`.
 - Тесты и стенд: расширены быстрые тесты `measure_smoke` (argv fastchess, негативные PGN-фикстуры, guard-ветки, поля LOS/nElo); `validate_bench.py` пересчитывает ожидаемые 95% CI от `--fake-pairs`. `Threads::Threads` подключён к `pike_core` как `PUBLIC`.
 - PeSTO PST перевёрнуты: белые используют `sq ^ 56`, чёрные — `sq`. До этого движок играл с инвертированной доской.
 - Поиск видит повторения, 50-ходовое правило и недостаточный материал; добавлена конверсия KQK/KRK/KBNK.

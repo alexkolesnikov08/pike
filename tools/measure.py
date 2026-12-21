@@ -2831,6 +2831,11 @@ def run_measurement(
             if not isinstance(raw_token, str):
                 return None
             lowered = raw_token.strip().lower()
+            # Знак NaN не несёт смысла: fastchess при 0/0 печатает «-nan»,
+            # при других путях — «nan»/«+nan». Канонизируем к «nan», не
+            # смешивая с ±inf (там знак важен).
+            if lowered in ("nan", "+nan", "-nan"):
+                return "nan"
             if lowered in ("inf", "+inf"):
                 return "+inf"
             return lowered or None
