@@ -12,7 +12,6 @@
 #include <exception>
 #include <iostream>
 #include <limits>
-#include <new>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -112,12 +111,14 @@ void UCI::cmd_setoption(std::istringstream& is) {
         send("info string invalid Hash value");
         return;
     }
-    // resize/clear нельзя делать, пока фоновый поиск читает TT.
-    stop_search(false);
+    // Транзакционно: сначала выделяем новый TT. При ошибке аллокации
+    // активный поиск не останавливается и не подавляется — старый TT цел.
+    // Только после успешной аллокации останавливаем поиск (он читает TT) и
+    // атомарно подменяем таблицу; старый буфер освобождает fresh.
     try {
-        tt_.resize(static_cast<std::size_t>(mb));
-    } catch (const std::bad_alloc&) {
-        send("info string Hash resize failed");
+        TranspositionTable fresh(static_cast<std::size_t>(mb));
+        stop_search(false);
+        tt_.swap(fresh);
     } catch (const std::exception&) {
         send("info string Hash resize failed");
     }

@@ -23,6 +23,11 @@ void TranspositionTable::resize(std::size_t megabytes) {
     mask_ = power - 1;
 }
 
+void TranspositionTable::swap(TranspositionTable& other) noexcept {
+    entries_.swap(other.entries_);
+    std::swap(mask_, other.mask_);
+}
+
 void TranspositionTable::clear() {
     std::fill(entries_.begin(), entries_.end(), TTEntry{});
 }

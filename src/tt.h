@@ -42,6 +42,9 @@ class TranspositionTable {
   public:
     explicit TranspositionTable(std::size_t megabytes = 16);
     void resize(std::size_t megabytes);
+    // Атомарная подмена содержимого (оба буфера уже выделены): после неё
+    // старый буфер остаётся в other и освобождается его деструктором.
+    void swap(TranspositionTable& other) noexcept;
     void clear();
 
     const TTEntry* probe(Key key) const;
