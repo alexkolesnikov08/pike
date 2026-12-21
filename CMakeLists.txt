@@ -80,9 +80,20 @@ if(BUILD_TESTING)
     set_tests_properties(uci_smoke PROPERTIES TIMEOUT 300)
     add_test(NAME measure_smoke
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/measure_smoke.py)
+    add_test(NAME ladder_smoke
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/ladder_smoke.py)
+    add_test(NAME tactics_smoke
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tactics_smoke.py)
+    add_test(NAME referee_smoke
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/referee_smoke.py)
+    add_test(NAME validate_bench_smoke
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/validate_bench_smoke.py)
+    add_test(NAME common_smoke
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/common_smoke.py)
     # Внешний таймаут обязан превышать внутренний timeout=180 в
     # tools/validate_bench.py: иначе CTest убьёт тест раньше, чем сработает
     # обработчик TimeoutExpired (нет validation.md/return 2), и не останется
     # запаса на остальные сценарии после smoke. 300 = 180 внутренний + 120 запас.
-    set_tests_properties(measure_smoke PROPERTIES TIMEOUT 300)
+    set_tests_properties(measure_smoke ladder_smoke tactics_smoke referee_smoke
+        validate_bench_smoke common_smoke PROPERTIES TIMEOUT 300)
 endif()
