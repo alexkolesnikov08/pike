@@ -353,6 +353,17 @@ void UCI::cmd_go(std::istringstream& is) {
             in_searchmoves = true;
             searchmoves_segment = 0;
         } else if (keyword == "mate") {
+            std::string raw;
+            if (!(is >> raw)) {
+                send("info string missing value for mate");
+                return;
+            }
+            long long value = 0;
+            if (!parse_int64_strict(raw, value) || value < 1 ||
+                value > std::numeric_limits<int>::max()) {
+                send("info string invalid value for mate: " + raw);
+                return;
+            }
             mate_warning = true;
         } else if (keyword == "wtime" || keyword == "btime" || keyword == "winc" ||
                    keyword == "binc" || keyword == "movetime" || keyword == "movestogo" ||

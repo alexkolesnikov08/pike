@@ -4497,6 +4497,12 @@ def main() -> int:
             ("go wtime 9223372036854775808", "invalid value for wtime"),
             ("go nodes 9223372036854775808", "invalid value for nodes"),
             ("go depth", "missing value for depth"),
+            ("go mate", "missing value for mate"),
+            ("go mate abc", "invalid value for mate"),
+            ("go mate 0", "invalid value for mate"),
+            ("go mate -1", "invalid value for mate"),
+            ("go mate 2147483648", "invalid value for mate"),
+            ("go mate 9223372036854775808", "invalid value for mate"),
             # 13-й цикл: невалидная go с mate не печатает mate-warning.
             ("go mate 3 wtime abc", "invalid value for wtime"),
             ("go wtime 100 btime", "missing value for btime"),
@@ -4664,8 +4670,8 @@ def main() -> int:
             engine.assert_no_extra_bestmove(0.02)
 
         # R25 LOW: повторные токены mate — ровно один warning на команду
-        # (парсер cmd_go ставит bool-флаг и печатает один раз после
-        # разбора; числа после mate игнорируются как неизвестные токены).
+        # (парсер cmd_go строго читает аргумент каждого mate и печатает
+        # предупреждение один раз после разбора).
         engine.send("position startpos")
         engine.send("go mate 3 mate 4 depth 1")
         line, seen_warn = engine.wait_line(
@@ -4723,6 +4729,8 @@ def main() -> int:
         for cmd, needle in [
             ("go wtime abc", "invalid value for wtime"),
             ("go mate 3 wtime abc", "invalid value for wtime"),
+            ("go mate abc", "invalid value for mate"),
+            ("go mate", "missing value for mate"),
             ("go depth 0", "invalid value for depth"),
             ("go searchmoves e2e5 depth 1", "invalid move in searchmoves"),
         ]:
