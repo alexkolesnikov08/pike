@@ -6,6 +6,7 @@
 #include "eval.h"
 
 #include <algorithm>
+#include <cstdlib>
 
 namespace pike {
 

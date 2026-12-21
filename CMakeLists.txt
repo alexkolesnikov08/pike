@@ -13,6 +13,7 @@ endif()
 
 option(PIKE_SANITIZE "Собрать с ASan/UBSan" OFF)
 option(PIKE_VERIFY "Проверять инварианты после каждого хода" OFF)
+option(PIKE_FUZZ "Собрать libFuzzer-цели (Clang, вне CI)" OFF)
 
 find_package(Threads REQUIRED)
 
@@ -61,6 +62,29 @@ if(PIKE_SANITIZE)
     target_compile_options(pike PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
     target_link_options(pike_core PUBLIC -fsanitize=address,undefined)
     target_link_options(pike PUBLIC -fsanitize=address,undefined)
+endif()
+
+if(PIKE_FUZZ)
+    if(MSVC OR NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "PIKE_FUZZ требует Clang с libFuzzer (например, Homebrew llvm)")
+    endif()
+    target_compile_options(pike_core PRIVATE -fsanitize=fuzzer-no-link)
+    target_compile_options(pike_core PUBLIC
+        -fsanitize=address,undefined -fno-omit-frame-pointer -g
+    )
+    target_link_options(pike_core PUBLIC -fsanitize=address,undefined)
+    foreach(fuzz_target IN ITEMS pike_fuzz_fen pike_fuzz_uci)
+        if(fuzz_target STREQUAL "pike_fuzz_fen")
+            add_executable(${fuzz_target} fuzz/fen_fuzz.cpp)
+        else()
+            add_executable(${fuzz_target} fuzz/uci_fuzz.cpp src/uci.cpp)
+        endif()
+        target_link_libraries(${fuzz_target} PRIVATE pike_core)
+        target_compile_options(${fuzz_target} PRIVATE
+            -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer -g
+        )
+        target_link_options(${fuzz_target} PRIVATE -fsanitize=fuzzer,address,undefined)
+    endforeach()
 endif()
 
 include(CTest)

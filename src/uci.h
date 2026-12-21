@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <mutex>
 #include <sstream>
 #include <string_view>
@@ -16,8 +17,11 @@ namespace pike {
 
 class UCI {
   public:
-    UCI();
+    explicit UCI(std::size_t hash_mb = 32);
     void loop();
+    // Fuzz-вход: разбирает команды как loop(), но без запуска поиска,
+    // без аллокации Hash и без perft/bench; вывод подавлен.
+    void fuzz_input(std::string_view input);
 
   private:
     struct Limits {
@@ -37,6 +41,7 @@ class UCI {
     void send(std::string_view line);
 
     void cmd_uci();
+    bool process_line(const std::string& line);
     void cmd_position(std::istringstream& is);
     void cmd_go(std::istringstream& is);
     void cmd_perft(std::istringstream& is);
@@ -61,9 +66,10 @@ class UCI {
     // Решение «печатать ли bestmove» и установка suppress в stop_search(false)
     // сериализуются отдельным мьютексом; во время join он не удерживается.
     bool suppress_bestmove_ = false;
+    bool fuzz_mode_ = false;
     std::mutex bestmove_mutex_;
     std::mutex output_mutex_;
-    TranspositionTable tt_{32};
+    TranspositionTable tt_;
 };
 
 } // namespace pike

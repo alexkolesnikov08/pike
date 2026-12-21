@@ -69,9 +69,12 @@ bool parse_int64_strict(std::string_view text, long long& out) {
 
 } // namespace
 
-UCI::UCI() = default;
+UCI::UCI(std::size_t hash_mb) : tt_(hash_mb) {}
 
 void UCI::send(std::string_view line) {
+    if (fuzz_mode_) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(output_mutex_);
     std::cout << line << '\n' << std::flush;
 }
@@ -109,6 +112,9 @@ void UCI::cmd_setoption(std::istringstream& is) {
     if (value.empty() || result.ec != std::errc{} || result.ptr != value.data() + value.size() ||
         mb < 1 || mb > 512) {
         send("info string invalid Hash value");
+        return;
+    }
+    if (fuzz_mode_) {
         return;
     }
     // Транзакционно: сначала выделяем новый TT. При ошибке аллокации
@@ -207,6 +213,9 @@ void UCI::cmd_position(std::istringstream& is) {
 }
 
 void UCI::start_search(const Limits& limits) {
+    if (fuzz_mode_) {
+        return;
+    }
     stop_search(true);
     {
         std::lock_guard<std::mutex> lock(bestmove_mutex_);
@@ -501,56 +510,81 @@ void UCI::cmd_bench() {
     send(out.str());
 }
 
+bool UCI::process_line(const std::string& line) {
+    std::istringstream is(line);
+    std::string token;
+    if (!(is >> token)) {
+        return true;
+    }
+
+    const std::string command = lower_ascii(token);
+    if (command == "uci") {
+        cmd_uci();
+    } else if (command == "isready") {
+        send("readyok");
+    } else if (command == "position") {
+        cmd_position(is);
+    } else if (command == "go") {
+        // Остановку старого поиска делает только валидный cmd_go через
+        // start_search: ошибочный go не должен убивать go infinite.
+        cmd_go(is);
+    } else if (command == "stop") {
+        stop_search(true);
+    } else if (command == "quit") {
+        stop_search(false);
+        return false;
+    } else if (command == "perft") {
+        if (!fuzz_mode_) {
+            cmd_perft(is);
+        }
+    } else if (command == "bench") {
+        if (!fuzz_mode_) {
+            cmd_bench();
+        }
+    } else if (command == "d") {
+        cmd_display();
+    } else if (command == "setoption") {
+        cmd_setoption(is);
+    } else if (command == "ucinewgame") {
+        stop_search(false);
+        tt_.clear();
+    } else if (command == "ponderhit") {
+        {
+            std::lock_guard<std::mutex> lock(wait_mutex_);
+            ponderhit_.store(true, std::memory_order_release);
+        }
+        wait_cv_.notify_all();
+    } else {
+        send("info string unknown command: " + token);
+    }
+    return true;
+}
+
 void UCI::loop() {
     init_bitboards();
 
     std::string line;
     while (std::getline(std::cin, line)) {
-        std::istringstream is(line);
-        std::string token;
-        if (!(is >> token)) {
-            continue;
-        }
-
-        const std::string command = lower_ascii(token);
-        if (command == "uci") {
-            cmd_uci();
-        } else if (command == "isready") {
-            send("readyok");
-        } else if (command == "position") {
-            cmd_position(is);
-        } else if (command == "go") {
-            // Остановку старого поиска делает только валидный cmd_go через
-            // start_search: ошибочный go не должен убивать go infinite.
-            cmd_go(is);
-        } else if (command == "stop") {
-            stop_search(true);
-        } else if (command == "quit") {
-            stop_search(false);
+        if (!process_line(line)) {
             break;
-        } else if (command == "perft") {
-            cmd_perft(is);
-        } else if (command == "bench") {
-            cmd_bench();
-        } else if (command == "d") {
-            cmd_display();
-        } else if (command == "setoption") {
-            cmd_setoption(is);
-        } else if (command == "ucinewgame") {
-            stop_search(false);
-            tt_.clear();
-        } else if (command == "ponderhit") {
-            {
-                std::lock_guard<std::mutex> lock(wait_mutex_);
-                ponderhit_.store(true, std::memory_order_release);
-            }
-            wait_cv_.notify_all();
-        } else {
-            send("info string unknown command: " + token);
         }
     }
 
     stop_search(false);
+}
+
+void UCI::fuzz_input(std::string_view input) {
+    fuzz_mode_ = true;
+    init_bitboards();
+    std::istringstream lines{std::string(input)};
+    std::string line;
+    while (std::getline(lines, line)) {
+        if (!process_line(line)) {
+            break;
+        }
+    }
+    stop_search(false);
+    fuzz_mode_ = false;
 }
 
 } // namespace pike
