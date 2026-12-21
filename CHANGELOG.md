@@ -11,6 +11,8 @@
 ## [Unreleased]
 
 ### Добавлено
+- Запланирован P3.1 (issues #28–#38): SEE, staged movegen, RFP, razoring, LMP, IIR, history gravity/countermove/continuation с переносом между ходами, TT static eval/aging/кластеры, time management, настоящий pondering, Syzygy. Correction history отложена (#39).
+- В `training/README.md` добавлен бэклог идей P4 (threats-входы, pawn-pair features, layer stacks, QAT), чтобы не потерять.
 - Опциональные libFuzzer-цели (`PIKE_FUZZ=ON`, вне CI): `pike_fuzz_fen` (FEN round-trip) и `pike_fuzz_uci` (`position`/`go`/`setoption` без запуска поиска и тяжёлых команд), seed-корпус в `fuzz/corpus/`, инструкция — `docs/fuzzing.md`.
 - Локальный `.clang-tidy` с набором `bugprone-*` (шумные для шахматного кода проверки отключены с обоснованием); команда `clang-tidy -p build src/*.cpp` добавлена в README/AGENTS, в CI не подключена. Реальных багов при первом прогоне не найдено.
 - Research-заметка `docs/research/incremental-cnn.md`: идея инкрементального CNN-оценщика для P4 — dirty-регион после хода, рост рецептивного поля на 8×8, архитектура с неглубоким trunk и тяжестью в pointwise/голове, внимание в голове vs внутри trunk, стоимость MAC, контракт паритета и план проверок.
