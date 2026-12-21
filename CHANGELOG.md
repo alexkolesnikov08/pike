@@ -25,6 +25,7 @@
 - P3: минимальный ponder, `searchmoves`, shortcut единственного легального корневого хода и строгая валидация `go` (подробно — [`docs/UCI.md`](docs/UCI.md)).
 
 ### Изменено
+- UCI: ожидание `ponderhit`/`stop` для `go ponder` и `go infinite` переведено с polling `sleep_for(1ms)` на `condition_variable` с изменением флагов под мьютексом; поведение ponder/infinite и подавление bestmove сохранены.
 - `SearchResult` очищен от тестовой диагностики (`blocked_double_nulls`, `aspiration_fail_low`, `aspiration_fail_high`); регрессии NMP и aspiration по-прежнему ловятся поведением (`nodes`/`score`/`depth`/`best`).
 - Документы: план P4 уточнён — baseline плоский MLP по доске, HalfKA — вторая сеть/reference, затем свёртки (несколько вариантов) и свёртки + channel attention (SE/CBAM); P4 (оценщик) и P5 (реранкер) — отдельные сети и этапы, общий backbone не требуется.
 - `.gitignore`: корневое `results/` ограничено `/results/`, добавлен `training/runs/` — чтобы `training/results/` можно было коммитить, а сырьё запусков оставалось локальным.

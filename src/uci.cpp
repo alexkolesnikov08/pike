@@ -211,8 +211,11 @@ void UCI::start_search(const Limits& limits) {
         std::lock_guard<std::mutex> lock(bestmove_mutex_);
         suppress_bestmove_ = false;
     }
-    stop_.store(false, std::memory_order_release);
-    ponderhit_.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(wait_mutex_);
+        stop_.store(false, std::memory_order_release);
+        ponderhit_.store(false, std::memory_order_release);
+    }
 
     const Position snapshot = pos_;
     search_thread_ = std::thread([this, snapshot, limits]() {
@@ -269,10 +272,11 @@ void UCI::start_search(const Limits& limits) {
         // старта после ponderhit; расчёт выше — только числа SearchLimits.
         // Если stop_ уже true, search быстро вернёт fallback-ход.
         if (limits.ponder) {
-            while (!ponderhit_.load(std::memory_order_acquire) &&
-                   !stop_.load(std::memory_order_acquire)) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
+            std::unique_lock<std::mutex> lock(wait_mutex_);
+            wait_cv_.wait(lock, [this] {
+                return ponderhit_.load(std::memory_order_acquire) ||
+                       stop_.load(std::memory_order_acquire);
+            });
         }
 
         const SearchResult result = search(snapshot, search_limits, stop_, tt_, on_info);
@@ -284,9 +288,8 @@ void UCI::start_search(const Limits& limits) {
         // Не-infinite ponder после ponderhit проходит обычные лимиты/время
         // и bestmove печатается сразу ниже, без дополнительного ожидания.
         if (limits.infinite && !(limits.ponder && ponderhit_.load(std::memory_order_acquire))) {
-            while (!stop_.load(std::memory_order_acquire)) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
+            std::unique_lock<std::mutex> lock(wait_mutex_);
+            wait_cv_.wait(lock, [this] { return stop_.load(std::memory_order_acquire); });
         }
 
         {
@@ -304,7 +307,11 @@ void UCI::stop_search(bool emit_bestmove) {
             std::lock_guard<std::mutex> lock(bestmove_mutex_);
             suppress_bestmove_ = true;
         }
-        stop_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(wait_mutex_);
+            stop_.store(true, std::memory_order_release);
+        }
+        wait_cv_.notify_all();
         search_thread_.join();
     }
 }
@@ -532,7 +539,11 @@ void UCI::loop() {
             stop_search(false);
             tt_.clear();
         } else if (command == "ponderhit") {
-            ponderhit_.store(true, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lock(wait_mutex_);
+                ponderhit_.store(true, std::memory_order_release);
+            }
+            wait_cv_.notify_all();
         } else {
             send("info string unknown command: " + token);
         }

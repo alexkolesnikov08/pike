@@ -5,6 +5,7 @@
 #include "tt.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <sstream>
 #include <string_view>
@@ -52,6 +53,11 @@ class UCI {
     std::thread search_thread_;
     std::atomic<bool> stop_{false};
     std::atomic<bool> ponderhit_{false};
+    // Событийное ожидание ponderhit/stop в поисковом потоке. Изменение
+    // флагов и notify выполняются под wait_mutex_, чтобы не потерять wakeup
+    // между проверкой предиката и засыпанием.
+    std::mutex wait_mutex_;
+    std::condition_variable wait_cv_;
     // Решение «печатать ли bestmove» и установка suppress в stop_search(false)
     // сериализуются отдельным мьютексом; во время join он не удерживается.
     bool suppress_bestmove_ = false;
