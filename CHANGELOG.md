@@ -11,6 +11,7 @@
 ## [Unreleased]
 
 ### Добавлено
+- Локальный `.clang-tidy` с набором `bugprone-*` (шумные для шахматного кода проверки отключены с обоснованием); команда `clang-tidy -p build src/*.cpp` добавлена в README/AGENTS, в CI не подключена. Реальных багов при первом прогоне не найдено.
 - Research-заметка `docs/research/incremental-cnn.md`: идея инкрементального CNN-оценщика для P4 — dirty-регион после хода, рост рецептивного поля на 8×8, архитектура с неглубоким trunk и тяжестью в pointwise/голове, внимание в голове vs внутри trunk, стоимость MAC, контракт паритета и план проверок.
 - Правила и спецификация ML-экспериментов (P4+): `training/README.md` — рабочий цикл, границы с ядром и `tools/`, что кладётся в git, хранение весов/датасетов в Kaggle/HF, MLflow-ready запись; `training/SPEC.md` — форматы ID, конфига, манифеста (`schema: 1`), реестра артефактов `training/artifacts.jsonl` и контракта сети Python↔C. `training/runs/` gitignored, `training/results/` участвует в git.
 - P2 baseline: PeSTO-оценка (материал, PST, tapered mg/eg, tempo, пара слонов), negamax/alpha-beta, quiescence, MVV-LVA, iterative deepening, UCI `info` с depth/score/nodes/time/pv.

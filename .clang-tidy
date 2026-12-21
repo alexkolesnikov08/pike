@@ -1,0 +1,20 @@
+---
+# Локальный clang-tidy для ядра Pike (не в CI: версия тула не закреплена).
+# Включены только bugprone-проверки; шумные для шахматного кода отключены:
+# - signed-bitwise: намеренные побитовые операции над int-перечислениями,
+#   индексами клеток и 64-битными хешами;
+# - easily-swappable-parameters: API с соседними int-параметрами
+#   (координаты/глубина/счётчики), сигнатуры зафиксированы и тестируются;
+# - throwing-static-initialization: статический CastlingMask строится
+#   constexpr-подобной лямбдой без реальных исключений;
+# - exception-escape: поиск в std::thread не должен бросать наружу;
+#   bad_alloc в потоке всё равно означал бы terminate.
+Checks: >
+  bugprone-*,
+  -bugprone-signed-bitwise,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-throwing-static-initialization,
+  -bugprone-exception-escape
+WarningsAsErrors: ''
+HeaderFilterRegex: 'src/.*'
+...

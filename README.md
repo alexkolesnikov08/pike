@@ -59,6 +59,13 @@ ctest --test-dir build --output-on-failure -LE slow   # unit, perft quick, UCI s
 ctest --test-dir build --output-on-failure -L slow    # startpos d6, Kiwipete d5
 ```
 
+Необязательный локальный clang-tidy по ядру (не в CI; нужен `compile_commands.json`, он
+генерируется CMake):
+
+```sh
+clang-tidy -p build src/*.cpp
+```
+
 Случайные партии с судьёй на python-chess:
 
 ```sh

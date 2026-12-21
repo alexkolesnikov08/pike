@@ -46,6 +46,9 @@ find src tests -type f \( -name '*.cpp' -o -name '*.h' \) -print0 \
 
 # Python-линт (в CI закреплён ruff 0.16.6)
 ruff check tools tests
+
+# Необязательный clang-tidy по ядру (локально, не в CI; см. .clang-tidy)
+clang-tidy -p build src/*.cpp
 ```
 
 Ручные команды `cmake -B build ...` эквивалентны пресетам и описаны в `README.md`.
