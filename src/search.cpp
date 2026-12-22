@@ -786,6 +786,7 @@ class Searcher {
         const int futility_base = futility_candidate ? get_static_eval() : 0;
         const bool futility = futility_candidate && futility_base + 300 <= alpha;
         bool futility_pruned = false;
+        bool lmp_pruned = false;
 
         // Ходы выдаются по стадиям: TT -> хорошие тактические -> killers ->
         // тихие по history -> плохие взятия; внутри стадий при равных
@@ -841,6 +842,19 @@ class Searcher {
                     undo_move(m);
                     continue;
                 }
+            }
+
+            // Late move pruning (LMP): только не-PV, не корень, вне шаха,
+            // малые глубины; пропускаем тихие ходы без шаха сверх порога
+            // ходов. Взятия, e.p. и все превращения отсекаются quiet-проверкой;
+            // ходы с шахом — gives_check. Узел уже имеет легальные ходы
+            // (legal > limit >= kLmpBase), поэтому ложный мат/пат невозможен.
+            // Оценка эвристическая: при lmp_pruned TT не пишем.
+            if (lmp_prune(legal, depth, ply, pv_node, in_check, pos_.rule50(), quiet,
+                          gives_check)) {
+                lmp_pruned = true;
+                undo_move(m);
+                continue;
             }
 
             // SEE-отсечения на малых глубинах: только не-PV, не корень, не в
@@ -960,7 +974,7 @@ class Searcher {
         // Корневая запись при searchmoves хранит оценку подмножества ходов;
         // на не-корневом узле (ply > 0, где TT-cutoff и работает) она
         // загрязнила бы TT. Поддерево (ply > 0) сохранять можно.
-        if (!rep_dependent && !(ply == 0 && !limits_.searchmoves.empty())) {
+        if (!rep_dependent && !lmp_pruned && !(ply == 0 && !limits_.searchmoves.empty())) {
             const int flag =
                 best <= original_alpha ? TT_UPPER : (best >= beta ? TT_LOWER : TT_EXACT);
             tt_.store(key, rep_context_, depth, score_to_tt(best, ply), flag, best_move,
@@ -1111,6 +1125,31 @@ bool razor_margin_ok(int static_eval, int alpha, int depth) noexcept {
         static_cast<long long>(kRazorMarginPerDepth) * static_cast<long long>(depth);
     const long long threshold = static_cast<long long>(alpha) - margin;
     return static_cast<long long>(static_eval) < threshold;
+}
+
+bool lmp_applicable(int depth, int ply, bool pv_node, bool in_check, int rule50) noexcept {
+    if (pv_node || in_check || ply <= 0) {
+        return false;
+    }
+    if (rule50 >= kLmpRule50Limit) {
+        return false;
+    }
+    return depth >= 1 && depth <= kLmpMaxDepth;
+}
+
+int lmp_move_limit(int depth) noexcept {
+    if (depth < 1 || depth > kLmpMaxDepth) {
+        return 0;
+    }
+    return kLmpBase + depth * depth;
+}
+
+bool lmp_prune(int legal, int depth, int ply, bool pv_node, bool in_check, int rule50, bool quiet,
+               bool gives_check) noexcept {
+    if (!lmp_applicable(depth, ply, pv_node, in_check, rule50) || !quiet || gives_check) {
+        return false;
+    }
+    return legal > lmp_move_limit(depth);
 }
 
 TimeBudget compute_time_budget(long long remaining_ms, long long increment_ms, int movestogo) {

@@ -124,6 +124,31 @@ bool razor_applicable(int depth, int ply, bool pv_node, bool in_check, int rule5
 // Чистая функция; арифметика в 64 битах, без переполнения на краях int.
 bool razor_margin_ok(int static_eval, int alpha, int depth) noexcept;
 
+// Late move pruning (LMP): на малых не-PV узлах вне шаха после `limit`
+// легальных ходов тихие ходы, не дающие шах, пропускаются. Взятия (включая
+// e.p.), все превращения, шахи, PV-узлы, корень, узлы в шахе и позиции
+// вблизи 50-ходовой ничьей (rule50 >= kLmpRule50Limit) не трогаются.
+// Коэффициенты консервативные, без тюнинга: не более kLmpMaxDepth глубины,
+// порог kLmpBase + depth*depth (4/7/12/19 легальных ходов на глубинах 1..4);
+// ходы сверх порога не ищутся (строгое legal > limit).
+constexpr int kLmpBase = 3;
+constexpr int kLmpMaxDepth = 4;
+constexpr int kLmpRule50Limit = 90;
+
+// Условия применимости LMP к узлу: не-PV, не корень (ply > 0), не шах,
+// глубина 1..kLmpMaxDepth, rule50 < kLmpRule50Limit. Чистая функция.
+bool lmp_applicable(int depth, int ply, bool pv_node, bool in_check, int rule50) noexcept;
+
+// Порог числа легальных ходов для глубины: kLmpBase + depth*depth при
+// глубине 1..kLmpMaxDepth, иначе 0 (неприменимо). Чистая функция.
+int lmp_move_limit(int depth) noexcept;
+
+// Признак пропуска хода по LMP: узел применим, ход тихий (не взятие, не
+// e.p., не превращение), не даёт шах и число уже обработанных легальных
+// ходов строго больше порога. Чистая функция.
+bool lmp_prune(int legal, int depth, int ply, bool pv_node, bool in_check, int rule50, bool quiet,
+               bool gives_check) noexcept;
+
 // Поиск работает с копией позиции. stop читается из другого потока.
 SearchResult search(Position pos, const SearchLimits& limits, const std::atomic<bool>& stop,
                     TranspositionTable& tt, const SearchInfoCallback& on_info = {},
