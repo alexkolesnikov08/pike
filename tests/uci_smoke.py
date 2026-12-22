@@ -3783,6 +3783,11 @@ def main() -> int:
         engine.send("setoption name Hash value 8")
         engine.send("isready")
         engine.expect_prefix("readyok", 10.0)
+        # Hash 1/16/64 МБ: resize/clear через UCI без долгих поисков.
+        for hash_mb in ("1", "16", "64"):
+            engine.send(f"setoption name Hash value {hash_mb}")
+            engine.send("isready")
+            engine.expect_prefix("readyok", 10.0)
         for bad in ("0", "513", "64abc", "abc"):
             engine.send(f"setoption name Hash value {bad}")
             line, _ = engine.wait_line(

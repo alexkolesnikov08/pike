@@ -150,6 +150,10 @@ class Searcher {
         // обновления не затухают. path_key_[0] — ключ предыдущего хода партии
         // (для countermove/continuation на корне); меняется только вместе с
         // позицией, копия pos_ в Searcher уже содержит историю ходов.
+        // Новое поколение TT: записи прошлых поисков уступают свежим даже
+        // при меньшей глубине; внутри одного поиска действует глубинный
+        // приоритет.
+        tt_.new_generation();
         std::fill(std::begin(path_key_), std::end(path_key_), -1);
         path_key_[0] = continuation_key_after(pos_, pos_.last_move());
         state_.decay();
@@ -735,6 +739,13 @@ class Searcher {
 
         int static_eval_value = 0;
         bool static_eval_ready = false;
+        // Static eval из TT: evaluate() зависит только от позиции (ключ),
+        // а не от history/rule50, поэтому совпавшая запись годится даже без
+        // TT-cutoff (другая история/глубина). Отсутствие/NO_EVAL — считаем.
+        if (tt_entry != nullptr && tt_entry->has_eval()) {
+            static_eval_value = tt_entry->eval;
+            static_eval_ready = true;
+        }
         const auto get_static_eval = [&]() {
             if (!static_eval_ready) {
                 static_eval_value = evaluate(pos_);
@@ -1081,8 +1092,9 @@ class Searcher {
         if (!rep_dependent && !lmp_pruned && !(ply == 0 && !limits_.searchmoves.empty())) {
             const int flag =
                 best <= original_alpha ? TT_UPPER : (best >= beta ? TT_LOWER : TT_EXACT);
+            const int store_eval = static_eval_ready ? static_eval_value : NO_EVAL;
             tt_.store(key, rep_context_, depth, score_to_tt(best, ply), flag, best_move,
-                      pos_.rule50());
+                      pos_.rule50(), store_eval);
         }
         return best;
     }

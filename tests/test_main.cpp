@@ -353,6 +353,10 @@ void test_zobrist_and_undo() {
 
 void test_tt_and_null_move() {
     static_assert(sizeof(TTEntry) == 32);
+    static_assert(alignof(TTEntry) == 8);
+    static_assert(sizeof(TTCluster) == 64);
+    static_assert(alignof(TTCluster) == 64);
+    static_assert(kTTClusterSize == 2);
     TranspositionTable tt(1);
     CHECK(tt.probe(12345) == nullptr);
     // Пустая запись (key=0, depth=-1) не является попаданием для probe(0)
@@ -373,6 +377,8 @@ void test_tt_and_null_move() {
         CHECK(zero_entry->flag == TT_EXACT);
         CHECK(zero_entry->best == MOVE_NONE);
         CHECK(zero_entry->rule50 == 3);
+        CHECK(zero_entry->eval == NO_EVAL);
+        CHECK(!zero_entry->has_eval());
     }
     tt.clear();
     CHECK(tt.probe(0) == nullptr);
@@ -389,6 +395,7 @@ void test_tt_and_null_move() {
         CHECK(entry->flag == TT_EXACT);
         CHECK(entry->best == e2e4);
         CHECK(entry->rule50 == 12);
+        CHECK(entry->eval == NO_EVAL);
     }
     // Мелкая запись с тем же ключом не должна затирать глубокую.
     tt.store(111, 0x1234, 3, 7, TT_UPPER, MOVE_NONE, 1);
@@ -490,6 +497,253 @@ void test_tt_and_null_move() {
     CHECK(pos.key() == before_key);
     CHECK(pos.side_to_move() == WHITE);
     CHECK(pos.rule50() == 77);
+}
+
+void test_tt_clusters_eval_aging() {
+    // Static eval: int16 + сентинел NO_EVAL, отрицательные значения и
+    // обновление без оценки (прежняя оценка не теряется).
+    {
+        TranspositionTable tt(1);
+        CHECK(tt.cluster_count() == 16384);
+        CHECK(tt.entry_count() == 32768);
+        tt.store(42, 0, 2, 10, TT_EXACT, MOVE_NONE, 0, 123);
+        const TTEntry* entry = tt.probe(42);
+        CHECK(entry != nullptr);
+        if (entry != nullptr) {
+            CHECK(entry->has_eval());
+            CHECK(entry->eval == 123);
+            CHECK(entry->generation == tt.generation());
+        }
+        tt.store(42, 0, 2, 11, TT_EXACT, MOVE_NONE, 0, -456);
+        entry = tt.probe(42);
+        CHECK(entry != nullptr && entry->has_eval() && entry->eval == -456);
+        // Store без eval (NO_EVAL) при том же ключе сохраняет прежнюю оценку.
+        tt.store(42, 0, 2, 12, TT_EXACT, MOVE_NONE, 0);
+        entry = tt.probe(42);
+        CHECK(entry != nullptr && entry->has_eval() && entry->eval == -456);
+        CHECK(entry != nullptr && entry->score == 12);
+        // NO_EVAL и значения вне int16 — «нет оценки»; края диапазона точны.
+        tt.store(43, 0, 2, 1, TT_EXACT, MOVE_NONE, 0, NO_EVAL);
+        entry = tt.probe(43);
+        CHECK(entry != nullptr && !entry->has_eval() && entry->eval == NO_EVAL);
+        tt.store(43, 0, 2, 1, TT_EXACT, MOVE_NONE, 0, 40000);
+        entry = tt.probe(43);
+        CHECK(entry != nullptr && !entry->has_eval());
+        tt.store(43, 0, 2, 1, TT_EXACT, MOVE_NONE, 0, -40000);
+        entry = tt.probe(43);
+        CHECK(entry != nullptr && !entry->has_eval());
+        tt.store(43, 0, 2, 1, TT_EXACT, MOVE_NONE, 0, 32766);
+        entry = tt.probe(43);
+        CHECK(entry != nullptr && entry->has_eval() && entry->eval == 32766);
+        tt.store(43, 0, 2, 1, TT_EXACT, MOVE_NONE, 0, -32768);
+        entry = tt.probe(43);
+        CHECK(entry != nullptr && entry->has_eval() && entry->eval == -32768);
+        // Глубина 0 — валидная запись (probe не путает с пустым слотом).
+        tt.store(44, 0, 0, 5, TT_LOWER, MOVE_NONE, 0, 7);
+        entry = tt.probe(44);
+        CHECK(entry != nullptr && entry->depth == 0 && entry->flag == TT_LOWER);
+    }
+
+    // clear/resize/swap: поколение растёт, содержимое очищается/меняется
+    // атомарно, размеры Hash 1/16/64 МБ дают ожидаемое число кластеров/слотов.
+    {
+        TranspositionTable a(1);
+        TranspositionTable b(2);
+        CHECK(a.cluster_count() == 16384);
+        CHECK(a.entry_count() == 32768);
+        CHECK(b.cluster_count() == 32768);
+        CHECK(b.entry_count() == 65536);
+        CHECK(a.cluster_count() * sizeof(TTCluster) == std::size_t{1} * 1024 * 1024);
+        const std::uint8_t gen_before_clear = a.generation();
+        a.clear();
+        CHECK(a.generation() == static_cast<std::uint8_t>(gen_before_clear + 1U));
+        CHECK(a.probe(0) == nullptr);
+        a.store(7, 0, 1, 1, TT_EXACT, MOVE_NONE, 0, 5);
+        const std::uint8_t gen_before_resize = a.generation();
+        a.resize(4);
+        CHECK(a.cluster_count() == 65536);
+        CHECK(a.generation() == static_cast<std::uint8_t>(gen_before_resize + 1U));
+        CHECK(a.probe(7) == nullptr);
+        a.resize(1);
+        CHECK(a.cluster_count() == 16384);
+
+        const Move e2e4 = make_move(make_square(FILE_E, RANK_2), make_square(FILE_E, RANK_4));
+        TranspositionTable x(1);
+        TranspositionTable y(2);
+        x.store(111, 0x11, 5, 42, TT_EXACT, e2e4, 3, 77);
+        y.store(222, 0x22, 4, -9, TT_LOWER, MOVE_NONE, 1, -33);
+        const std::uint8_t gx = x.generation();
+        const std::uint8_t gy = y.generation();
+        x.swap(y);
+        CHECK(x.cluster_count() == 32768);
+        CHECK(y.cluster_count() == 16384);
+        CHECK(x.generation() == gy);
+        CHECK(y.generation() == gx);
+        const TTEntry* ex = x.probe(222);
+        CHECK(ex != nullptr && ex->score == -9 && ex->eval == -33);
+        CHECK(x.probe(111) == nullptr);
+        const TTEntry* ey = y.probe(111);
+        CHECK(ey != nullptr && ey->score == 42 && ey->eval == 77 && ey->best == e2e4);
+        CHECK(y.probe(222) == nullptr);
+    }
+    for (const std::size_t mb : {std::size_t{1}, std::size_t{16}, std::size_t{64}}) {
+        TranspositionTable tt(mb);
+        const std::size_t expected_clusters = (mb * 1024 * 1024) / sizeof(TTCluster);
+        CHECK(tt.cluster_count() == expected_clusters);
+        CHECK(tt.entry_count() == expected_clusters * kTTClusterSize);
+        CHECK(tt.cluster_count() * sizeof(TTCluster) == mb * 1024 * 1024);
+        tt.store(0x1234, 0x55, 3, -7, TT_UPPER, MOVE_NONE, 4, 91);
+        const TTEntry* entry = tt.probe(0x1234);
+        CHECK(entry != nullptr && entry->score == -7 && entry->eval == 91);
+        tt.clear();
+        CHECK(tt.probe(0x1234) == nullptr);
+        CHECK(tt.probe(0) == nullptr);
+        tt.resize(1);
+        CHECK(tt.cluster_count() == 16384);
+        CHECK(tt.probe(0x1234) == nullptr);
+    }
+
+    // Кластер (2 слота): пустой слот занимается раньше вытеснения; в одном
+    // поколении мелкая запись не вытесняет глубокую; равная глубина/мелкая
+    // жертва обновляет более мелкий слот.
+    {
+        TranspositionTable tt(1);
+        const Key stride = static_cast<Key>(tt.cluster_count());
+        const Key k0 = 1;
+        const Key k1 = 1 + stride;
+        const Key k2 = 1 + 2 * stride;
+        CHECK((k0 & (stride - 1)) == (k1 & (stride - 1)));
+        CHECK((k0 & (stride - 1)) == (k2 & (stride - 1)));
+        tt.store(k0, 0, 10, 1, TT_EXACT, MOVE_NONE, 0, 11);
+        tt.store(k1, 0, 1, 2, TT_EXACT, MOVE_NONE, 0, 22);
+        const TTEntry* e0 = tt.probe(k0);
+        const TTEntry* e1 = tt.probe(k1);
+        CHECK(e0 != nullptr && e0->depth == 10 && e0->eval == 11);
+        CHECK(e1 != nullptr && e1->depth == 1 && e1->eval == 22);
+        // Оба слота заняты текущим поколением и глубже новой записи.
+        tt.store(k2, 0, 0, 3, TT_EXACT, MOVE_NONE, 0, 33);
+        CHECK(tt.probe(k2) == nullptr);
+        CHECK(tt.probe(k0) != nullptr);
+        CHECK(tt.probe(k1) != nullptr);
+        // Глубина 1 равна мелкому слоту k1 — вытесняет его, k0 цел.
+        tt.store(k2, 0, 1, 3, TT_EXACT, MOVE_NONE, 0, 33);
+        CHECK(tt.probe(k0) != nullptr && tt.probe(k0)->depth == 10);
+        CHECK(tt.probe(k2) != nullptr && tt.probe(k2)->depth == 1);
+        CHECK(tt.probe(k1) == nullptr);
+    }
+
+    // Aging: запись старого поколения уступает новой даже более мелкой;
+    // из двух старых вытесняется более мелкая; та же запись того же
+    // поколения с меньшей глубиной не перезаписывает глубокую.
+    {
+        TranspositionTable tt(1);
+        const Key stride = static_cast<Key>(tt.cluster_count());
+        const Key k0 = 1;
+        const Key k1 = 1 + stride;
+        const Key k2 = 1 + 2 * stride;
+        tt.store(k0, 0, 10, 1, TT_EXACT, MOVE_NONE, 0, 11);
+        tt.store(k2, 0, 1, 2, TT_EXACT, MOVE_NONE, 0, 22);
+        tt.new_generation();
+        // Новая запись глубины 0: оба слота старые, вытесняется k2 (глубина 1),
+        // k0 (глубина 10) остаётся.
+        tt.store(k1, 0, 0, 3, TT_EXACT, MOVE_NONE, 0, 33);
+        const TTEntry* e1 = tt.probe(k1);
+        const TTEntry* e0 = tt.probe(k0);
+        CHECK(e1 != nullptr && e1->depth == 0 && e1->generation == tt.generation());
+        CHECK(e0 != nullptr && e0->depth == 10);
+        CHECK(tt.probe(k2) == nullptr);
+        // Оставшаяся старая k0 (глубина 10) уступает новой k2 глубины 0.
+        tt.store(k2, 0, 0, 4, TT_EXACT, MOVE_NONE, 0, 44);
+        const TTEntry* e2 = tt.probe(k2);
+        CHECK(e2 != nullptr && e2->depth == 0 && e2->generation == tt.generation());
+        CHECK(tt.probe(k1) != nullptr);
+        CHECK(tt.probe(k0) == nullptr);
+
+        // Та же запись: в одном поколении мелкая не затирает глубокую,
+        // в новом поколении — затирает.
+        TranspositionTable same(1);
+        same.store(0x2000, 0, 10, 100, TT_EXACT, MOVE_NONE, 0, 1);
+        same.store(0x2000, 0, 1, 50, TT_EXACT, MOVE_NONE, 0, 2);
+        const TTEntry* se = same.probe(0x2000);
+        CHECK(se != nullptr && se->depth == 10 && se->score == 100 && se->eval == 1);
+        same.new_generation();
+        same.store(0x2000, 0, 1, 60, TT_EXACT, MOVE_NONE, 0, 3);
+        se = same.probe(0x2000);
+        CHECK(se != nullptr && se->depth == 1 && se->score == 60 && se->eval == 3);
+        CHECK(se != nullptr && se->generation == same.generation());
+    }
+
+    // Обёртка uint8 generation: старые записи остаются валидными для probe,
+    // clear() заполняет пустые слоты и не даёт probe(0) ложного попадания
+    // даже после возврата generation к 0.
+    {
+        TranspositionTable tt(1);
+        tt.store(0x1000, 0, 3, 7, TT_EXACT, MOVE_NONE, 0, 9);
+        const std::uint8_t start = tt.generation();
+        for (int i = 0; i < 256; ++i) {
+            tt.new_generation();
+        }
+        CHECK(tt.generation() == start);
+        const TTEntry* entry = tt.probe(0x1000);
+        CHECK(entry != nullptr && entry->depth == 3 && entry->eval == 9);
+        tt.clear();
+        CHECK(tt.generation() == static_cast<std::uint8_t>(start + 1U));
+        CHECK(tt.probe(0x1000) == nullptr);
+        while (tt.generation() != 0) {
+            tt.new_generation();
+        }
+        CHECK(tt.probe(0) == nullptr);
+        tt.store(0, 0, 1, 5, TT_EXACT, MOVE_NONE, 0, 1);
+        entry = tt.probe(0);
+        CHECK(entry != nullptr && entry->score == 5);
+    }
+
+    // Static eval в поиске: дочерние записи depth 2 хранят evaluate(child),
+    // а заранее записанная eval (даже с чужими history/rule50 и depth 0, без
+    // TT-cutoff) переиспользуется в RFP и сокращает дерево; NO_EVAL — нет.
+    {
+        Position pos;
+        CHECK(pos.set("4k3/8/8/8/8/8/4P3/4K3 w - - 0 1"));
+        SearchLimits limits;
+        limits.depth = 2;
+        std::atomic<bool> stop{false};
+        TranspositionTable tt_fresh(1);
+        const SearchResult fresh = search(pos, limits, stop, tt_fresh);
+
+        TranspositionTable tt_noeval(1);
+        MoveList moves;
+        generate_pseudo_legal(pos, moves);
+        for (int i = 0; i < moves.size; ++i) {
+            const Move m = moves.moves[i];
+            if (!pos.is_legal(m)) {
+                continue;
+            }
+            Position child = pos;
+            child.make_move(m);
+            tt_noeval.store(child.key(), 0xDEADBEEFULL, 0, 123, TT_EXACT, MOVE_NONE,
+                            child.rule50() + 7);
+        }
+        const SearchResult noeval = search(pos, limits, stop, tt_noeval);
+        CHECK(noeval.nodes == fresh.nodes);
+        CHECK(noeval.score == fresh.score);
+        CHECK(noeval.best == fresh.best);
+
+        TranspositionTable tt_eval(1);
+        for (int i = 0; i < moves.size; ++i) {
+            const Move m = moves.moves[i];
+            if (!pos.is_legal(m)) {
+                continue;
+            }
+            Position child = pos;
+            child.make_move(m);
+            tt_eval.store(child.key(), 0xDEADBEEFULL, 0, 123, TT_EXACT, MOVE_NONE,
+                          child.rule50() + 7, 10000);
+        }
+        const SearchResult reused = search(pos, limits, stop, tt_eval);
+        CHECK(reused.score == fresh.score);
+        CHECK(reused.best == fresh.best);
+        CHECK(reused.nodes < fresh.nodes);
+    }
 }
 
 void test_soft_gate() {
@@ -3127,7 +3381,7 @@ void test_search() {
     // (depth>=3, не шах, static eval >= beta, непешечный материал), но
     // allow_null=false. На staged-порядке с RFP, razoring, IIR и
     // history/countermove/continuation корректно score == 6, best == c1d2,
-    // nodes == 16753; мутант allow_null=false -> true меняет
+    // nodes == 16815; мутант allow_null=false -> true меняет
     // score/best/nodes (до RFP было score == 7, nodes == 35979).
     {
         Position dn_pos;
@@ -3140,7 +3394,7 @@ void test_search() {
         CHECK(dn_res.depth == 8);
         CHECK(dn_res.score == 6);
         CHECK(dn_res.best == dn_pos.move_from_uci("c1d2"));
-        CHECK(dn_res.nodes == 16753);
+        CHECK(dn_res.nodes == 16815);
         CHECK(dn_res.best != MOVE_NONE && dn_pos.is_legal(dn_res.best));
     }
 
@@ -3171,6 +3425,7 @@ void test_search() {
         generate_pseudo_legal(tt_pos, moves);
         bool saw_child = false;
         bool saw_non_exact_flag = false;
+        bool saw_eval = false;
         for (int i = 0; i < moves.size; ++i) {
             const Move m = moves.moves[i];
             if (!tt_pos.is_legal(m)) {
@@ -3185,12 +3440,17 @@ void test_search() {
             saw_child = true;
             CHECK(entry->rule50 == child.rule50());
             CHECK(entry->history != 0);
+            if (entry->has_eval()) {
+                saw_eval = true;
+                CHECK(entry->eval == evaluate(child));
+            }
             if (entry->flag != TT_EXACT) {
                 saw_non_exact_flag = true;
             }
         }
         CHECK(saw_child);
         CHECK(saw_non_exact_flag);
+        CHECK(saw_eval);
     }
 
     // TT: при одинаковом ключе, но другом history/rule50 записи не должны
@@ -3436,7 +3696,7 @@ void test_search() {
     // Дискриминирующая регрессия aspiration fail-high: на этой позиции
     // на глубине 8 поиск выходит за search_beta и после re-search с RFP,
     // razoring, LMP, IIR и history-эвристиками получает
-    // score=158/best=d7e5/nodes=17997. Мутант, оставляющий только fail-low
+    // score=158/best=d7e5/nodes=17993. Мутант, оставляющий только fail-low
     // ветку, даёт другие score/nodes (best == d7e5 совпадает), то есть
     // ловится по score и nodes.
     {
@@ -3449,7 +3709,7 @@ void test_search() {
         const SearchResult asp_fh_res = search(asp_fh_pos, asp_fh_limits, asp_fh_stop, tt_asp_fh);
         CHECK(asp_fh_res.depth == 8);
         CHECK(asp_fh_res.score == 158);
-        CHECK(asp_fh_res.nodes == 17997);
+        CHECK(asp_fh_res.nodes == 17993);
         CHECK(asp_fh_res.best == asp_fh_pos.move_from_uci("d7e5"));
         CHECK(asp_fh_res.best != MOVE_NONE && asp_fh_pos.is_legal(asp_fh_res.best));
     }
@@ -3482,7 +3742,7 @@ void test_search() {
     // SEE-отсечение плохих взятий в qsearch: у белых единственное взятие
     // Qxd5 (SEE -800, пешка c6 защищает d5; при взятии ферзь теряется).
     // На depth 3 с SEE-отсечением, RFP, razoring, LMP, IIR и
-    // history-эвристиками корректно score=808/nodes=877; мутант без
+    // history-эвристиками корректно score=808/nodes=876; мутант без
     // SEE-отсечения в qsearch меняет nodes (score/best совпадают) —
     // дискриминатор по nodes.
     {
@@ -3498,7 +3758,7 @@ void test_search() {
             search(see_qsearch_pos, see_qsearch_limits, see_qsearch_stop, tt_see_qsearch);
         CHECK(see_qsearch_res.depth == 3);
         CHECK(see_qsearch_res.score == 808);
-        CHECK(see_qsearch_res.nodes == 877);
+        CHECK(see_qsearch_res.nodes == 876);
         CHECK(see_qsearch_res.best != MOVE_NONE && see_qsearch_pos.is_legal(see_qsearch_res.best));
     }
 
@@ -3897,7 +4157,7 @@ void test_search_lmp() {
 void test_search_iir() {
     // Интеграция IIR: на глубине 6 в не-PV узлах без TT-хода редукция
     // реально срабатывает и меняет результат поиска: с history-эвристиками
-    // корректно score=10/best=e2a6/nodes=41096. При отключённом IIR
+    // корректно score=10/best=e2a6/nodes=41081. При отключённом IIR
     // получается другое дерево (дискриминатор по score/best/nodes).
     {
         Position pos;
@@ -3910,7 +4170,7 @@ void test_search_iir() {
         CHECK(res.depth == 6);
         CHECK(res.score == 10);
         CHECK(res.best == pos.move_from_uci("e2a6"));
-        CHECK(res.nodes == 41096);
+        CHECK(res.nodes == 41081);
         CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
     }
 
@@ -4456,6 +4716,7 @@ int main(int argc, char** argv) {
         test_fen();
         test_zobrist_and_undo();
         test_tt_and_null_move();
+        test_tt_clusters_eval_aging();
         test_move_parsing();
         test_soft_gate();
         test_lmr_reduction();
@@ -4485,6 +4746,7 @@ int main(int argc, char** argv) {
         test_fen();
         test_zobrist_and_undo();
         test_tt_and_null_move();
+        test_tt_clusters_eval_aging();
         test_move_parsing();
         test_soft_gate();
         test_lmr_reduction();
