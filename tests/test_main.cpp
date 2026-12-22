@@ -631,10 +631,11 @@ void test_soft_gate() {
     }
 
     // Сброс unstable_last_ после fail-low ветки (глубина 9, soft 400):
-    // на текущем порядке ходов глубина 6 — fail-low (score 42 при окне
-    // 102±25), глубина 7 — внутри окна (score 50 при 42±25) и стабильна.
+    // на текущем порядке ходов глубина 6 — fail-low (score 76 при окне
+    // 102±25), глубина 7 — fail-low (score 50 при окне 76±25), глубина 8 —
+    // внутри окна (score 43 при 50±25) и стабильна.
     // elapsed=250 > soft/2 выставлен на глубине 6, поэтому корректный код
-    // останавливается гейтом перед глубиной 8 (depth==7), а мутант-защёлка
+    // останавливается гейтом перед глубиной 9 (depth==8), а мутант-защёлка
     // `unstable_last_ |= ...` дошёл бы до глубины 9.
     {
         Position pos;
@@ -656,8 +657,8 @@ void test_soft_gate() {
                 }
             },
             [&] { return fake_ms; });
-        CHECK(res.depth == 7);
-        CHECK(info_count == 7);
+        CHECK(res.depth == 8);
+        CHECK(info_count == 8);
     }
 
     // Fake-clock hard-дедлайн в check_limits(): soft большой (гейт между
@@ -916,6 +917,79 @@ void test_rfp() {
     CHECK(!rfp_cutoff(INT_MAX, INT_MIN, 1, false));
     CHECK(!rfp_cutoff(INT_MAX, INT_MIN, INT_MAX, true));
     CHECK(rfp_cutoff(INT_MAX, INT_MIN, 1, true));
+}
+
+void test_razor() {
+    // Применимость razoring: базовый случай — не-PV, не корень, не шах,
+    // глубина 1..kRazorMaxDepth, rule50 < 90, alpha не в матовой области.
+    CHECK(razor_applicable(1, 1, false, false, 0, 0));
+    CHECK(razor_applicable(kRazorMaxDepth, 1, false, false, 0, 0));
+    CHECK(razor_applicable(2, 127, false, false, 0, 50));
+
+    // PV-узел: razoring запрещён при любых прочих подходящих условиях.
+    CHECK(!razor_applicable(1, 1, true, false, 0, 0));
+    CHECK(!razor_applicable(kRazorMaxDepth, 32, true, false, 0, -500));
+    // Корень (ply == 0) и отрицательный ply.
+    CHECK(!razor_applicable(1, 0, false, false, 0, 0));
+    CHECK(!razor_applicable(1, -1, false, false, 0, 0));
+    // Шах: razoring не применяется, даже если все прочие условия выполнены.
+    CHECK(!razor_applicable(1, 1, false, true, 0, 0));
+    CHECK(!razor_applicable(kRazorMaxDepth, 10, false, true, 0, -300));
+
+    // Глубина: 0/отрицательная/выше капа/переполнение.
+    CHECK(!razor_applicable(0, 1, false, false, 0, 0));
+    CHECK(!razor_applicable(-1, 1, false, false, 0, 0));
+    CHECK(!razor_applicable(INT_MIN, 1, false, false, 0, 0));
+    CHECK(!razor_applicable(kRazorMaxDepth + 1, 1, false, false, 0, 0));
+    CHECK(!razor_applicable(INT_MAX, 1, false, false, 0, 0));
+
+    // Гард 50-ходового правила: 89 ещё можно, 90/100/INT_MAX — нельзя.
+    CHECK(razor_applicable(1, 1, false, false, kRazorRule50Limit - 1, 0));
+    CHECK(!razor_applicable(1, 1, false, false, kRazorRule50Limit, 0));
+    CHECK(!razor_applicable(1, 1, false, false, 100, 0));
+    CHECK(!razor_applicable(1, 1, false, false, INT_MAX, 0));
+
+    // Матовые/бесконечные границы alpha: |alpha| < MATE - MAX_PLY.
+    // В search.cpp MATE=31000, MAX_PLY=128 => граница 30872.
+    constexpr int kMateLimit = 31000 - 128;
+    CHECK(razor_applicable(1, 1, false, false, 0, kMateLimit - 1));
+    CHECK(razor_applicable(1, 1, false, false, 0, -(kMateLimit - 1)));
+    CHECK(!razor_applicable(1, 1, false, false, 0, kMateLimit));
+    CHECK(!razor_applicable(1, 1, false, false, 0, -kMateLimit));
+    CHECK(!razor_applicable(1, 1, false, false, 0, kMateLimit + 1));
+    CHECK(!razor_applicable(1, 1, false, false, 0, -kMateLimit - 1));
+    CHECK(!razor_applicable(1, 1, false, false, 0, 31000));
+    CHECK(!razor_applicable(1, 1, false, false, 0, -31000));
+    CHECK(!razor_applicable(1, 1, false, false, 0, INT_MAX));
+    CHECK(!razor_applicable(1, 1, false, false, 0, INT_MIN));
+
+    // Порог razoring: static_eval < alpha - margin(depth),
+    // margin(depth) = kRazorMarginBase + kRazorMarginPerDepth * depth
+    // (400/700/1000 cp на глубинах 1/2/3). Граница строгая (<).
+    CHECK(razor_margin_ok(-401, 0, 1)); // 0 - 400 = -400
+    CHECK(!razor_margin_ok(-400, 0, 1));
+    CHECK(!razor_margin_ok(-399, 0, 1));
+    CHECK(razor_margin_ok(500 - (kRazorMarginBase + 3 * kRazorMarginPerDepth) - 1, 500, 3));
+    CHECK(!razor_margin_ok(500 - (kRazorMarginBase + 3 * kRazorMarginPerDepth), 500, 3));
+    CHECK(razor_margin_ok(-901, -200, 2)); // -200 - 700 = -900
+    CHECK(!razor_margin_ok(-900, -200, 2));
+    CHECK(razor_margin_ok(1000 - (kRazorMarginBase + kRazorMarginPerDepth) - 1, 1000, 1));
+    CHECK(!razor_margin_ok(1000 - (kRazorMarginBase + kRazorMarginPerDepth), 1000, 1));
+
+    // Глубина вне [1, kRazorMaxDepth] — порога нет даже при крайних оценках.
+    CHECK(!razor_margin_ok(INT_MIN, INT_MAX, 0));
+    CHECK(!razor_margin_ok(INT_MIN, INT_MAX, -1));
+    CHECK(!razor_margin_ok(INT_MIN, INT_MAX, kRazorMaxDepth + 1));
+    CHECK(!razor_margin_ok(INT_MIN, INT_MAX, INT_MAX));
+    CHECK(!razor_margin_ok(INT_MIN, INT_MAX, INT_MIN));
+
+    // Края int: порог в 64 битах, без переполнения alpha - margin.
+    CHECK(razor_margin_ok(INT_MIN, INT_MAX, 3));
+    CHECK(!razor_margin_ok(INT_MAX, INT_MIN, 3));
+    CHECK(razor_margin_ok(INT_MAX - 401, INT_MAX, 1)); // порог INT_MAX - 400
+    CHECK(!razor_margin_ok(INT_MAX - 400, INT_MAX, 1));
+    CHECK(!razor_margin_ok(INT_MIN, INT_MIN, 1)); // порог ниже INT_MIN
+    CHECK(!razor_margin_ok(INT_MAX, INT_MAX, kRazorMaxDepth));
 }
 
 void test_see() {
@@ -2513,8 +2587,8 @@ void test_search() {
     // применяется и идут реальные ходы.
     // На depth 6 stale-узел после null даёт ложный cutoff за 1 узел, и
     // корректный перебор единственного хода тоже за 1 узел, поэтому depth 6
-    // не различает. На depth 8 с работающими SEE-сортировкой, SEE-отсечениями
-    // и RFP корректно nodes=200170 (TT 1 МБ), мутант
+    // не различает. На depth 8 с работающими SEE-сортировкой, SEE-отсечениями,
+    // RFP и razoring корректно nodes=199449 (TT 1 МБ), мутант
     // opponent_has_move=true даёт другое число узлов. score/best на этом FEN
     // совпадают даже на depth 12, дискриминатор только nodes.
     {
@@ -2529,15 +2603,15 @@ void test_search() {
         CHECK(nmp_stale_res.depth == 8);
         CHECK(nmp_stale_res.best == nmp_stale.move_from_uci("b7b1"));
         CHECK(nmp_stale_res.score == 0);
-        CHECK(nmp_stale_res.nodes == 200170);
+        CHECK(nmp_stale_res.nodes == 199449);
     }
 
     // Регрессия запрета второго null подряд: на этой позиции на глубине 8
     // узел сразу после null-хода дважды удовлетворяет условиям NMP
     // (depth>=3, не шах, static eval >= beta, непешечный материал), но
-    // allow_null=false. На staged-порядке и с RFP корректно score == 6,
-    // best == c1d2, nodes == 39318; мутант allow_null=false -> true меняет
-    // score/best/nodes (до RFP было score == 7, nodes == 35979).
+    // allow_null=false. На staged-порядке, с RFP и razoring корректно
+    // score == 6, best == c1d2, nodes == 39310; мутант allow_null=false -> true
+    // меняет score/best/nodes (до RFP было score == 7, nodes == 35979).
     {
         Position dn_pos;
         CHECK(dn_pos.set("2k3r1/pp3ppp/8/8/8/8/PP3PPP/2K3R1 w - - 0 1"));
@@ -2549,7 +2623,7 @@ void test_search() {
         CHECK(dn_res.depth == 8);
         CHECK(dn_res.score == 6);
         CHECK(dn_res.best == dn_pos.move_from_uci("c1d2"));
-        CHECK(dn_res.nodes == 39318);
+        CHECK(dn_res.nodes == 39310);
         CHECK(dn_res.best != MOVE_NONE && dn_pos.is_legal(dn_res.best));
     }
 
@@ -2740,10 +2814,11 @@ void test_search() {
     {
         // C2+C4: одна позиция ловит гарды rule50 futility/NMP/RFP (rule50 92
         // base, после четырёх тихих полуходов 96). На текущем порядке ходов,
-        // SEE и RFP корректно: score=0/best=e4d4/nodes=12828. Снятие
-        // RFP-гарда rule50<90 даёт score=660/best=c1c7/nodes=29838 (падает по
-        // score, best и nodes); мутанты futility/NMP-гардов тоже меняют
-        // score/best/nodes.
+        // SEE, RFP и razoring корректно: score=0/best=e2c2/nodes=12779.
+        // Снятие RFP-гарда rule50<90 даёт score=660/best=c1c7/nodes=29257
+        // (падает по score, best и nodes); мутант futility-гарда меняет nodes
+        // на 8393 (score/best совпадают); мутант NMP-гарда даёт
+        // score=660/best=c1c7/nodes=17432.
         // Ходы играются на живой позиции, чтобы история повторений
         // совпала с фаззинговой (поиск читает history_states).
         Position fifty_pos;
@@ -2761,8 +2836,8 @@ void test_search() {
         const SearchResult fifty_res = search(fifty_pos, fifty_limits, fifty_stop, tt_fifty_guard);
         CHECK(fifty_res.depth == 6);
         CHECK(fifty_res.score == 0);
-        CHECK(fifty_res.best == fifty_pos.move_from_uci("e4d4"));
-        CHECK(fifty_res.nodes == 12828);
+        CHECK(fifty_res.best == fifty_pos.move_from_uci("e2c2"));
+        CHECK(fifty_res.nodes == 12779);
         CHECK(fifty_res.best != MOVE_NONE && fifty_pos.is_legal(fifty_res.best));
     }
     {
@@ -2770,10 +2845,11 @@ void test_search() {
         // обратимыми циклами ладья/король: позиция в истории встречается
         // дважды+, и тихий futility-ход на глубине 1 в неё проверяем.
         // На depth 6 ветка гарда недостижима, поэтому глубина 6 ничего не
-        // различает; на depth 7 на текущем порядке ходов, SEE и RFP
-        // корректно: score=480, best=g1h1, nodes=2404. После включения RFP
-        // мутант без этого гарда здесь даёт те же значения (эффект
-        // маскируется RFP), точные значения сохранены как регрессия поиска.
+        // различает; на depth 7 на текущем порядке ходов, SEE, RFP и
+        // razoring корректно: score=480, best=g1h1, nodes=2342. После
+        // включения RFP мутант без этого гарда здесь даёт те же значения
+        // (эффект маскируется RFP), точные значения сохранены как регрессия
+        // поиска.
         Position rep_pos;
         CHECK(rep_pos.set("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"));
         for (const char* uci : {"b4b1", "c7c5", "b1g1", "h5h7", "g1c1", "h7h8", "c1g1", "h8h7",
@@ -2790,7 +2866,7 @@ void test_search() {
         CHECK(rep_res.depth == 7);
         CHECK(rep_res.score == 480);
         CHECK(rep_res.best == rep_pos.move_from_uci("g1h1"));
-        CHECK(rep_res.nodes == 2404);
+        CHECK(rep_res.nodes == 2342);
         CHECK(rep_res.best != MOVE_NONE && rep_pos.is_legal(rep_res.best));
     }
 
@@ -2823,9 +2899,10 @@ void test_search() {
     }
 
     // Дискриминирующая регрессия aspiration: на этой позиции поиск с окном
-    // ±25 на глубине >= 5 на текущем порядке ходов, SEE и RFP даёт staged
-    // score=42/nodes=5039; при отключённом aspiration мутант даёт другие
-    // nodes/score. Стартовая позиция из блока выше такого различия не даёт.
+    // ±25 на глубине >= 5 на текущем порядке ходов, SEE, RFP и razoring даёт
+    // staged score=76/nodes=3788; при отключённом aspiration мутант даёт
+    // другие nodes/score. Стартовая позиция из блока выше такого различия не
+    // даёт.
     {
         Position asp2_pos;
         CHECK(asp2_pos.set("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"));
@@ -2835,15 +2912,15 @@ void test_search() {
         std::atomic<bool> asp2_stop{false};
         const SearchResult asp2_res = search(asp2_pos, asp2_limits, asp2_stop, tt_asp2);
         CHECK(asp2_res.depth == 6);
-        CHECK(asp2_res.score == 42);
-        CHECK(asp2_res.nodes == 5039);
+        CHECK(asp2_res.score == 76);
+        CHECK(asp2_res.nodes == 3788);
     }
 
     // Дискриминирующая регрессия aspiration fail-high: на этой позиции
-    // на глубине 8 поиск выходит за search_beta и после re-search с RFP
-    // получает score=137/best=d7e5/nodes=49299. Мутант, оставляющий только
-    // fail-low ветку, даёт score=142/nodes=19513 (best == d7e5 совпадает),
-    // то есть ловится по score и nodes.
+    // на глубине 8 поиск выходит за search_beta и после re-search с RFP и
+    // razoring получает score=137/best=d7e5/nodes=46072. Мутант, оставляющий
+    // только fail-low ветку, даёт score=142/nodes=18097 (best == d7e5
+    // совпадает), то есть ловится по score и nodes.
     {
         Position asp_fh_pos;
         CHECK(asp_fh_pos.set("4rrk1/pp1n3p/3q2pQ/2pP4/2P1P3/P7/1P3PP1/3RR1K1 b - - 7 9"));
@@ -2854,7 +2931,7 @@ void test_search() {
         const SearchResult asp_fh_res = search(asp_fh_pos, asp_fh_limits, asp_fh_stop, tt_asp_fh);
         CHECK(asp_fh_res.depth == 8);
         CHECK(asp_fh_res.score == 137);
-        CHECK(asp_fh_res.nodes == 49299);
+        CHECK(asp_fh_res.nodes == 46072);
         CHECK(asp_fh_res.best == asp_fh_pos.move_from_uci("d7e5"));
         CHECK(asp_fh_res.best != MOVE_NONE && asp_fh_pos.is_legal(asp_fh_res.best));
     }
@@ -2862,7 +2939,7 @@ void test_search() {
     // SEE-сортировка и SEE-отсечения: на этой позиции Qxd5 — ядовитое взятие
     // (ладья d5 защищена пешкой c6, SEE -400), а gxh5 — хорошее (SEE +100).
     // Хорошие взятия идут выше тихих, плохие — ниже; точные
-    // score=390/best=d1e2/nodes=2512 фиксируют порядок и отсечения.
+    // score=390/best=d1e2/nodes=2507 фиксируют порядок и отсечения.
     {
         Position see_order_pos;
         CHECK(see_order_pos.set("4k3/8/2p5/3r1p1p/6P1/8/8/3QK3 w - - 0 1"));
@@ -2880,15 +2957,15 @@ void test_search() {
         CHECK(see_order_res.depth == 5);
         CHECK(see_order_res.score == 390);
         CHECK(see_order_res.best == see_order_pos.move_from_uci("d1e2"));
-        CHECK(see_order_res.nodes == 2512);
+        CHECK(see_order_res.nodes == 2507);
         CHECK(see_order_res.best != MOVE_NONE && see_order_pos.is_legal(see_order_res.best));
     }
 
     // SEE-отсечение плохих взятий в qsearch: у белых единственное взятие
     // Qxd5 (SEE -800, пешка c6 защищает d5; при взятии ферзь теряется).
-    // На depth 3 с SEE-отсечением и RFP корректно score=816/nodes=1679;
-    // мутант без SEE-отсечения в qsearch даёт другие nodes (score/best
-    // совпадают), дискриминатор — nodes.
+    // На depth 3 с SEE-отсечением, RFP и razoring корректно
+    // score=816/nodes=1686; мутант без SEE-отсечения в qsearch даёт другие
+    // nodes (score/best совпадают), дискриминатор — nodes.
     {
         Position see_qsearch_pos;
         CHECK(see_qsearch_pos.set("4k3/8/2p5/3p4/8/8/8/3QK3 w - - 0 1"));
@@ -2902,7 +2979,7 @@ void test_search() {
             search(see_qsearch_pos, see_qsearch_limits, see_qsearch_stop, tt_see_qsearch);
         CHECK(see_qsearch_res.depth == 3);
         CHECK(see_qsearch_res.score == 816);
-        CHECK(see_qsearch_res.nodes == 1679);
+        CHECK(see_qsearch_res.nodes == 1686);
         CHECK(see_qsearch_res.best != MOVE_NONE && see_qsearch_pos.is_legal(see_qsearch_res.best));
     }
 
@@ -2933,8 +3010,8 @@ void test_search() {
 void test_search_rfp() {
     // Интеграция RFP: на Kiwipete depth 4 отсечение реально срабатывает
     // внутри negamax (только не-PV узлы вне шаха, depth 1..8, rule50<90):
-    // корректно score=37/best=d5e6/nodes=21044. При отключённом RFP
-    // получается nodes=25573 при тех же score/best — дискриминатор по nodes.
+    // корректно score=37/best=d5e6/nodes=21019. При отключённом RFP
+    // получается nodes=25327 при тех же score/best — дискриминатор по nodes.
     {
         Position pos;
         CHECK(pos.set("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"));
@@ -2946,13 +3023,126 @@ void test_search_rfp() {
         CHECK(res.depth == 4);
         CHECK(res.score == 37);
         CHECK(res.best == pos.move_from_uci("d5e6"));
-        CHECK(res.nodes == 21044);
+        CHECK(res.nodes == 21019);
         CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
     }
 
     // Терминальные и ничейные узлы не получают ложный RFP-cutoff:
     // у патового корня и при rule50>=100 результат 0 (а не статическая
     // оценка материала), у заматованного корня — мат.
+    {
+        Position stale;
+        CHECK(stale.set("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1"));
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 3;
+        std::atomic<bool> stop{false};
+        const SearchResult res = search(stale, limits, stop, tt);
+        CHECK(res.best == MOVE_NONE);
+        CHECK(res.score == 0);
+    }
+    {
+        Position fifty;
+        CHECK(fifty.set("7k/8/8/8/8/8/8/KQ6 w - - 100 1"));
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 3;
+        std::atomic<bool> stop{false};
+        const SearchResult res = search(fifty, limits, stop, tt);
+        CHECK(res.score == 0);
+        CHECK(res.best != MOVE_NONE && fifty.is_legal(res.best));
+    }
+    {
+        Position mated;
+        CHECK(mated.set("7k/6Q1/6K1/8/8/8/8/8 b - - 0 1"));
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 3;
+        std::atomic<bool> stop{false};
+        const SearchResult res = search(mated, limits, stop, tt);
+        CHECK(res.best == MOVE_NONE);
+        CHECK(res.score == -31000);
+    }
+}
+
+void test_search_razoring() {
+    // Интеграция razoring: на этой позиции на depth 3 razoring реально
+    // срабатывает и сокращает дерево: корректно score=1549, best=c6d7,
+    // nodes=267. При отключённом razoring nodes=325 (score/best те же).
+    // Если возвращать qsearch-оценку даже при qsearch > alpha (без гарда
+    // razor_score <= alpha), получается score=1568/nodes=225 — блок ловит
+    // оба мутанта.
+    {
+        Position pos;
+        CHECK(pos.set("4k3/3n4/2P5/8/8/8/8/3RK3 w - - 0 1"));
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 3;
+        std::atomic<bool> stop{false};
+        const SearchResult res = search(pos, limits, stop, tt);
+        CHECK(res.depth == 3);
+        CHECK(res.score == 1549);
+        CHECK(res.best == pos.move_from_uci("c6d7"));
+        CHECK(res.nodes == 267);
+        CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
+    }
+
+    // Гард PV: razoring не должен применяться на PV-узлах. На depth 5 в
+    // этой позиции корректно nodes=846 (score=1591, best=c6d7); мутант,
+    // снимающий pv_node-гард, даёт nodes=871.
+    {
+        Position pos;
+        CHECK(pos.set("4k3/3n4/2P5/8/8/8/8/3RK3 w - - 0 1"));
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 5;
+        std::atomic<bool> stop{false};
+        const SearchResult res = search(pos, limits, stop, tt);
+        CHECK(res.depth == 5);
+        CHECK(res.score == 1591);
+        CHECK(res.best == pos.move_from_uci("c6d7"));
+        CHECK(res.nodes == 846);
+        CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
+    }
+
+    // Гард шаха: в шахе razoring запрещён. На depth 5 правильно
+    // score=0/best=b7b1/nodes=4305; мутант без in_check-гарда даёт
+    // best=b7g7/nodes=4047 — ловится и по best, и по nodes.
+    {
+        Position pos;
+        CHECK(pos.set("2B4k/1q6/4Q1K1/8/8/8/8/8 b - - 0 1"));
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 5;
+        std::atomic<bool> stop{false};
+        const SearchResult res = search(pos, limits, stop, tt);
+        CHECK(res.depth == 5);
+        CHECK(res.score == 0);
+        CHECK(res.best == pos.move_from_uci("b7b1"));
+        CHECK(res.nodes == 4305);
+        CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
+    }
+
+    // Гард rule50: при rule50 >= 90 razoring выключен (как RFP/NMP).
+    // На depth 3 с rule50=98 корректно score=0/best=b1c1/nodes=124;
+    // мутант без rule50-гарда даёт nodes=172.
+    {
+        Position pos;
+        CHECK(pos.set("7k/8/8/8/8/8/8/KQ6 w - - 98 1"));
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 3;
+        std::atomic<bool> stop{false};
+        const SearchResult res = search(pos, limits, stop, tt);
+        CHECK(res.depth == 3);
+        CHECK(res.score == 0);
+        CHECK(res.best == pos.move_from_uci("b1c1"));
+        CHECK(res.nodes == 124);
+        CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
+    }
+
+    // Терминальные и ничейные позиции не получают ложный razoring-cutoff:
+    // пат и rule50>=100 дают 0, заматованный корень — мат.
     {
         Position stale;
         CHECK(stale.set("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1"));
@@ -3240,11 +3430,13 @@ int main(int argc, char** argv) {
         test_lmr_reduction();
         test_check_extension();
         test_rfp();
+        test_razor();
         test_see();
         test_movepicker();
         test_known_draw_pv();
         test_search();
         test_search_rfp();
+        test_search_razoring();
         run_perft_cases(kQuickPerft, sizeof(kQuickPerft) / sizeof(kQuickPerft[0]));
         run_perft_cases(kFullPerft, sizeof(kFullPerft) / sizeof(kFullPerft[0]));
     } else if (quick_only) {
@@ -3259,11 +3451,13 @@ int main(int argc, char** argv) {
         test_lmr_reduction();
         test_check_extension();
         test_rfp();
+        test_razor();
         test_see();
         test_movepicker();
         test_known_draw_pv();
         test_search();
         test_search_rfp();
+        test_search_razoring();
         run_perft_cases(kQuickPerft, sizeof(kQuickPerft) / sizeof(kQuickPerft[0]));
     }
 

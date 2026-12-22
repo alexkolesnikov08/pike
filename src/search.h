@@ -101,6 +101,29 @@ bool rfp_margin_ok(int static_eval, int beta, int depth) noexcept;
 // static_eval при срабатывании — fail-soft (>= beta). Чистая функция.
 bool rfp_cutoff(int static_eval, int beta, int depth, bool has_legal_move) noexcept;
 
+// Razoring: на малых не-PV узлах вне шаха при статической оценке сильно
+// ниже alpha узел сначала проверяется упрощённым qsearch; если qsearch не
+// превышает alpha, его верхняя граница возвращается вместо полного перебора.
+// Коэффициенты консервативные, без тюнинга: margin = 100 + 300 * depth cp
+// (400/700/1000 cp на глубинах 1/2/3). На глубине 1 порог строже futility
+// (300 cp), поэтому razoring не подменяет futility на близких оценках; при
+// qsearch > alpha узел продолжает обычный поиск (RFP здесь не пересекается:
+// он требует eval >= beta + margin, а razoring — eval < alpha - margin).
+constexpr int kRazorMarginBase = 100;
+constexpr int kRazorMarginPerDepth = 300;
+constexpr int kRazorMaxDepth = 3;
+constexpr int kRazorRule50Limit = 90;
+
+// Условия применимости razoring: не-PV, не корень (ply > 0), не шах,
+// глубина 1..kRazorMaxDepth, rule50 < kRazorRule50Limit, alpha не в матовой
+// области (|alpha| < MATE - MAX_PLY). Чистая функция.
+bool razor_applicable(int depth, int ply, bool pv_node, bool in_check, int rule50,
+                      int alpha) noexcept;
+
+// Razoring-порог: static_eval < alpha - (kRazorMarginBase + kRazorMarginPerDepth*depth).
+// Чистая функция; арифметика в 64 битах, без переполнения на краях int.
+bool razor_margin_ok(int static_eval, int alpha, int depth) noexcept;
+
 // Поиск работает с копией позиции. stop читается из другого потока.
 SearchResult search(Position pos, const SearchLimits& limits, const std::atomic<bool>& stop,
                     TranspositionTable& tt, const SearchInfoCallback& on_info = {},

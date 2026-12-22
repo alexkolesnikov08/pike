@@ -695,6 +695,32 @@ class Searcher {
             return static_eval_value;
         };
 
+        // Razoring: на малых не-PV узлах вне шаха, если статическая оценка
+        // сильно ниже alpha, пробуем сразу qsearch. Узел уже посчитан в
+        // negamax, поэтому qsearch вызывается с already_counted=true (без
+        // двойного инкремента; его потомки учитываются и проверяют лимиты).
+        // Если qsearch <= alpha, это корректная fail-soft верхняя граница —
+        // возвращаем её; если qsearch > alpha, тактический ресурс найден и
+        // продолжаем обычный поиск без подмены alpha/beta. rep_dependent от
+        // qsearch пробрасывается (для NMP/TT). В TT эвристика не пишется:
+        // ранний return идёт до записи. RFP и futility не конфликтуют:
+        // RFP требует eval >= beta + margin (при alpha < beta несовместимо с
+        // eval < alpha - margin), futility на d1 имеет порог 300 < 400.
+        if (razor_applicable(depth, ply, pv_node, in_check, pos_.rule50(), alpha)) {
+            const int razor_eval = get_static_eval();
+            if (razor_margin_ok(razor_eval, alpha, depth)) {
+                bool razor_rep = false;
+                const int razor_score = qsearch(alpha, beta, ply, razor_rep, true);
+                if (stopped_) {
+                    return 0;
+                }
+                if (razor_score <= alpha) {
+                    rep_dependent = rep_dependent || razor_rep;
+                    return razor_score;
+                }
+            }
+        }
+
         // Reverse futility pruning (RFP): не-PV узел вне шаха; если статическая
         // оценка выше beta на margin*depth, сразу fail-soft возврат оценки.
         // Гарды: ply > 0 (не корень), depth 1..8, rule50 < 90, beta не матовая
@@ -1059,6 +1085,32 @@ bool rfp_margin_ok(int static_eval, int beta, int depth) noexcept {
 
 bool rfp_cutoff(int static_eval, int beta, int depth, bool has_legal_move) noexcept {
     return has_legal_move && rfp_margin_ok(static_eval, beta, depth);
+}
+
+bool razor_applicable(int depth, int ply, bool pv_node, bool in_check, int rule50,
+                      int alpha) noexcept {
+    if (pv_node || in_check || ply <= 0) {
+        return false;
+    }
+    if (depth < 1 || depth > kRazorMaxDepth) {
+        return false;
+    }
+    if (rule50 >= kRazorRule50Limit) {
+        return false;
+    }
+    // Матовые/бесконечные границы окна: не путать cp-оценку с MATE/INF.
+    return alpha > -MATE + MAX_PLY && alpha < MATE - MAX_PLY;
+}
+
+bool razor_margin_ok(int static_eval, int alpha, int depth) noexcept {
+    if (depth < 1 || depth > kRazorMaxDepth) {
+        return false;
+    }
+    const long long margin =
+        static_cast<long long>(kRazorMarginBase) +
+        static_cast<long long>(kRazorMarginPerDepth) * static_cast<long long>(depth);
+    const long long threshold = static_cast<long long>(alpha) - margin;
+    return static_cast<long long>(static_eval) < threshold;
 }
 
 TimeBudget compute_time_budget(long long remaining_ms, long long increment_ms, int movestogo) {
