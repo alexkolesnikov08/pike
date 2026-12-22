@@ -2,6 +2,7 @@
 #include "eval.h"
 #include "movegen.h"
 #include "search.h"
+#include "see.h"
 #include "tt.h"
 
 #include <algorithm>
@@ -530,22 +531,33 @@ class Searcher {
         if (m == tt_move) {
             return 10'000'000;
         }
-        if (move_flag(m) == PROMOTION) {
-            const Piece victim = pos_.piece_on(to_sq(m));
-            int score = 8'000'000 + 100 * piece_value(promotion_type(m));
-            if (victim != NO_PIECE) {
-                score += 100 * piece_value(type_of(victim));
+        const int flag = move_flag(m);
+        const Piece victim = flag == EN_PASSANT ? NO_PIECE : pos_.piece_on(to_sq(m));
+        const Piece attacker = pos_.piece_on(from_sq(m));
+        const PieceType attacker_type = attacker != NO_PIECE ? type_of(attacker) : NO_PIECE_TYPE;
+        int victim_value = 0;
+        if (flag == EN_PASSANT) {
+            victim_value = piece_value(PAWN);
+        } else if (victim != NO_PIECE) {
+            victim_value = piece_value(type_of(victim));
+        }
+        const bool is_capture = flag == EN_PASSANT || victim != NO_PIECE;
+        const int mvvlva = 100 * victim_value - piece_value(attacker_type);
+        if (flag == PROMOTION) {
+            // Взятие с превращением — тоже взятие: плохое по SEE уходит
+            // вниз, тихое превращение остаётся в верхней полосе.
+            if (is_capture && !see_ge(pos_, m, 0)) {
+                return -1'000'000 + mvvlva;
             }
-            return score;
+            return 8'000'000 + 100 * piece_value(promotion_type(m)) + 100 * victim_value;
         }
-        if (move_flag(m) == EN_PASSANT) {
-            const Piece attacker = pos_.piece_on(from_sq(m));
-            return 1'000'000 + 100 * piece_value(PAWN) - piece_value(type_of(attacker));
-        }
-        const Piece victim = pos_.piece_on(to_sq(m));
-        if (victim != NO_PIECE) {
-            const Piece attacker = pos_.piece_on(from_sq(m));
-            return 1'000'000 + 100 * piece_value(type_of(victim)) - piece_value(type_of(attacker));
+        if (is_capture) {
+            // Хорошие взятия (SEE >= 0) — выше killers/history, плохие —
+            // ниже всех тихих ходов; внутри полосы порядок по MVV-LVA.
+            if (see_ge(pos_, m, 0)) {
+                return 2'000'000 + mvvlva;
+            }
+            return -1'000'000 + mvvlva;
         }
         if (m == killers_[0][ply]) {
             return 900'000;
@@ -646,8 +658,19 @@ class Searcher {
             if (!in_check && !is_capture_or_promotion(pos_, m)) {
                 continue;
             }
+            // В шахе все взятия-защиты обязательны; вне шаха плохие по SEE
+            // реальные взятия на горизонте не ищем. Тихие превращения и ходы,
+            // дающие шах, не отсекаем. SEE считается до do_move, на исходной
+            // позиции.
+            const bool is_capture =
+                move_flag(m) == EN_PASSANT || pos_.piece_on(to_sq(m)) != NO_PIECE;
+            const bool see_good = in_check || !is_capture || see_ge(pos_, m, 0);
             do_move(m);
             if (!mover_king_safe()) {
+                undo_move(m);
+                continue;
+            }
+            if (!see_good && !pos_.in_check()) {
                 undo_move(m);
                 continue;
             }
@@ -829,6 +852,17 @@ class Searcher {
                 continue;
             }
             const bool quiet = !is_capture_or_promotion(pos_, m);
+            // Настоящее взятие (обычное или e.p.), в отличие от тихого
+            // превращения; для SEE-отсечений считаем только его.
+            const bool is_capture =
+                move_flag(m) == EN_PASSANT || pos_.piece_on(to_sq(m)) != NO_PIECE;
+            // SEE-отсечения на малых глубинах: только не-PV, не корень, не в
+            // шахе, не для ходов, дающих шах, и не для первого легального
+            // хода. SEE считается до do_move на исходной позиции: после хода
+            // see() не находит перемещённую фигуру (from пуст) и возвращает 0.
+            const bool see_candidate = !pv_node && ply > 0 && !in_check && legal >= 1 &&
+                                       ((is_capture && depth <= 6) || (quiet && depth <= 4));
+            const int see_value = see_candidate ? see(pos_, m) : 0;
             do_move(m);
             if (!mover_king_safe()) {
                 undo_move(m);
@@ -853,6 +887,19 @@ class Searcher {
                     undo_move(m);
                     continue;
                 }
+            }
+
+            // SEE-отсечения на малых глубинах: только не-PV, не корень, не в
+            // шахе и не для ходов, дающих шах. Первый легальный ход не режем,
+            // чтобы у узла была настоящая оценка (кроме futility-ветки).
+            const bool see_prune_ok = !pv_node && ply > 0 && !in_check && !gives_check && legal > 1;
+            if (see_prune_ok && is_capture && depth <= 6 && see_value < 0) {
+                undo_move(m);
+                continue;
+            }
+            if (see_prune_ok && quiet && depth <= 4 && see_value < -100 * depth) {
+                undo_move(m);
+                continue;
             }
 
             int new_depth = depth - 1;

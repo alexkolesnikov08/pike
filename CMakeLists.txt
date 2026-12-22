@@ -24,6 +24,7 @@ add_library(pike_core STATIC
     src/movegen.cpp
     src/perft.cpp
     src/eval.cpp
+    src/see.cpp
     src/search.cpp
     src/tt.cpp
 )

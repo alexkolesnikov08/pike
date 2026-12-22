@@ -5,6 +5,7 @@
 #include "perft.h"
 #include "position.h"
 #include "search.h"
+#include "see.h"
 #include "tt.h"
 #include "zobrist.h"
 
@@ -830,6 +831,131 @@ void test_check_extension() {
     }
     // root_depth == 0: ply < 0 невозможно при ply >= 0.
     CHECK(!check_extension_allowed(1, 0, 0));
+}
+
+void test_see() {
+    Position pos;
+
+    // Простой размен: пешка берёт незащищённую пешку.
+    CHECK(pos.set("4k3/8/8/3p4/4P3/8/8/4K3 w - - 0 1"));
+    Move m = pos.move_from_uci("e4d5");
+    CHECK(m != MOVE_NONE && pos.is_legal(m));
+    CHECK(see(pos, m) == 100);
+    CHECK(see_ge(pos, m, 100));
+    CHECK(!see_ge(pos, m, 101));
+
+    // Защищённая пешка: взятие с равным разменом.
+    CHECK(pos.set("4k3/8/2p5/3p4/4P3/8/8/4K3 w - - 0 1"));
+    m = pos.move_from_uci("e4d5");
+    CHECK(m != MOVE_NONE && pos.is_legal(m));
+    CHECK(see(pos, m) == 0);
+    CHECK(see_ge(pos, m, 0));
+    CHECK(!see_ge(pos, m, 1));
+
+    // Взятие с поддержкой: после размена пешек белая пешка остаётся.
+    CHECK(pos.set("4k3/8/2p5/3p4/2P1P3/8/8/4K3 w - - 0 1"));
+    m = pos.move_from_uci("e4d5");
+    CHECK(m != MOVE_NONE && pos.is_legal(m));
+    CHECK(see(pos, m) == 100);
+
+    // Ладья берёт пешку, защищённую конём: потеря ладьи.
+    CHECK(pos.set("4k3/8/5n2/3p4/8/8/8/3RK3 w - - 0 1"));
+    m = pos.move_from_uci("d1d5");
+    CHECK(m != MOVE_NONE && pos.is_legal(m));
+    CHECK(see(pos, m) == -400);
+    CHECK(!see_ge(pos, m, 0));
+
+    // Рентген: после Rxd5 Rxd5 cxd5 вступает вторая ладья d8.
+    CHECK(pos.set("3rk3/3r4/8/3p4/2P5/8/8/3RK3 w - - 0 1"));
+    m = pos.move_from_uci("d1d5");
+    CHECK(m != MOVE_NONE && pos.is_legal(m));
+    CHECK(see(pos, m) == 0);
+
+    // Связка: конь e7 связан ладьёй e1 с королём e8 и не может перевзяться
+    // на d5, поэтому взятие пешки выигрывает материал.
+    CHECK(pos.set("4k3/4n3/8/3p4/2P5/8/8/K3R3 w - - 0 1"));
+    m = pos.move_from_uci("c4d5");
+    CHECK(m != MOVE_NONE && pos.is_legal(m));
+    CHECK(see(pos, m) == 100);
+
+    // Взятие на проходе: цель пустая, снимается пешка d5.
+    CHECK(pos.set("k7/8/8/3pP3/8/8/8/K7 w - d6 0 1"));
+    m = pos.move_from_uci("e5d6");
+    CHECK(m != MOVE_NONE && move_flag(m) == EN_PASSANT && pos.is_legal(m));
+    CHECK(see(pos, m) == 100);
+    // То же взятие на проходе, но ладья d8 перехватывает пешку d6.
+    CHECK(pos.set("k2r4/8/8/3pP3/8/8/8/K7 w - d6 0 1"));
+    m = pos.move_from_uci("e5d6");
+    CHECK(m != MOVE_NONE && move_flag(m) == EN_PASSANT && pos.is_legal(m));
+    CHECK(see(pos, m) == 0);
+
+    // Превращения: прирост материала от смены пешки на фигуру входит в SEE.
+    CHECK(pos.set("7k/P7/8/8/8/8/8/7K w - - 0 1"));
+    CHECK(see(pos, pos.move_from_uci("a7a8q")) == 800);
+    CHECK(see(pos, pos.move_from_uci("a7a8r")) == 400);
+    CHECK(see(pos, pos.move_from_uci("a7a8b")) == 230);
+    CHECK(see(pos, pos.move_from_uci("a7a8n")) == 220);
+    // Взятие с превращением: пешка b7 берёт ладью a8.
+    CHECK(pos.set("r6k/1P6/8/8/8/8/8/7K w - - 0 1"));
+    m = pos.move_from_uci("b7a8q");
+    CHECK(m != MOVE_NONE && move_flag(m) == PROMOTION && pos.is_legal(m));
+    CHECK(see(pos, m) == 1300);
+    // То же, но ладья b8 отыгрывает ферзя: 500 + 800 - 900 = 400.
+    CHECK(pos.set("rr5k/1P6/8/8/8/8/8/7K w - - 0 1"));
+    m = pos.move_from_uci("b7a8q");
+    CHECK(m != MOVE_NONE && pos.is_legal(m));
+    CHECK(see(pos, m) == 400);
+
+    // Тихий ход: SEE отрицателен, если фигура попадает под выгодное взятие.
+    CHECK(pos.set("4k3/8/8/8/1p6/8/8/1N2K3 w - - 0 1"));
+    CHECK(see(pos, pos.move_from_uci("b1d2")) == 0);
+    const Move nc3 = pos.move_from_uci("b1c3");
+    CHECK(nc3 != MOVE_NONE && pos.is_legal(nc3));
+    CHECK(see(pos, nc3) == -320);
+    CHECK(!see_ge(pos, nc3, 0));
+    CHECK(see_ge(pos, nc3, -320));
+    CHECK(!see_ge(pos, nc3, -319));
+
+    // Рокировка — материал не меняется.
+    CHECK(pos.set("4k3/8/8/8/8/8/8/4K2R w K - 0 1"));
+    m = pos.move_from_uci("e1g1");
+    CHECK(m != MOVE_NONE && move_flag(m) == CASTLING && pos.is_legal(m));
+    CHECK(see(pos, m) == 0);
+
+    // Перевзятие пешкой с превращением на последней горизонтали: после
+    // a6xa8 чёрной ладьи белая пешка b7 берёт a8=Q, поэтому для чёрных
+    // 500 - (500 + 800) = -800 (раньше превращение не учитывалось и было 0).
+    CHECK(pos.set("R3k3/1P6/r7/8/8/8/8/4K3 b - - 0 1"));
+    m = pos.move_from_uci("a6a8");
+    CHECK(m != MOVE_NONE && pos.is_legal(m));
+    CHECK(see(pos, m) == -800);
+    CHECK(!see_ge(pos, m, 0));
+    // Цепочка с превращением: после b7xa8=Q вторая ладья a5 берёт ферзя;
+    // 500 - (500 + 800) + 900 = +100.
+    CHECK(pos.set("R3k3/1P6/r7/r7/8/8/8/4K3 b - - 0 1"));
+    m = pos.move_from_uci("a6a8");
+    CHECK(m != MOVE_NONE && pos.is_legal(m));
+    CHECK(see(pos, m) == 100);
+
+    // Король как перевзватывающий атакующий: Rxd7 берёт коня, но король e8
+    // легально берёт ладью на d7 -> 320 - 500 = -180.
+    CHECK(pos.set("4k3/3n4/8/8/8/8/8/3RK3 w - - 0 1"));
+    m = pos.move_from_uci("d1d7");
+    CHECK(m != MOVE_NONE && pos.is_legal(m));
+    CHECK(see(pos, m) == -180);
+    CHECK(!see_ge(pos, m, 0));
+    // Если d7 защищено пешкой c6, король не может перевзять (поле под боем),
+    // поэтому взятие коня выигрывает 320.
+    CHECK(pos.set("4k3/3n4/2P5/8/8/8/8/3RK3 w - - 0 1"));
+    m = pos.move_from_uci("d1d7");
+    CHECK(m != MOVE_NONE && pos.is_legal(m));
+    CHECK(see(pos, m) == 320);
+
+    // Цвет пешечных атак: чёрная пешка e4 берёт d3.
+    CHECK(pos.set("4k3/8/8/8/4p3/3P4/8/4K3 b - - 0 1"));
+    m = pos.move_from_uci("e4d3");
+    CHECK(m != MOVE_NONE && pos.is_legal(m));
+    CHECK(see(pos, m) == 100);
 }
 
 void test_known_draw_pv() {
@@ -2068,8 +2194,9 @@ void test_search() {
     // применяется и идут реальные ходы.
     // На depth 6 stale-узел после null даёт ложный cutoff за 1 узел, и
     // корректный перебор единственного хода тоже за 1 узел, поэтому depth 6
-    // не различает. На depth 8 корректно nodes=520696 (TT 1 МБ), мутант
-    // opponent_has_move=true даёт nodes=520668. score/best на этом FEN
+    // не различает. На depth 8 с работающими SEE-сортировкой и
+    // отсечениями корректно nodes=276427 (TT 1 МБ), мутант
+    // opponent_has_move=true даёт другое число узлов. score/best на этом FEN
     // совпадают даже на depth 12, дискриминатор только nodes.
     {
         Position nmp_stale;
@@ -2083,14 +2210,14 @@ void test_search() {
         CHECK(nmp_stale_res.depth == 8);
         CHECK(nmp_stale_res.best == nmp_stale.move_from_uci("b7b1"));
         CHECK(nmp_stale_res.score == 0);
-        CHECK(nmp_stale_res.nodes == 520696);
+        CHECK(nmp_stale_res.nodes == 276427);
     }
 
     // Регрессия запрета второго null подряд: на этой позиции на глубине 8
     // узел сразу после null-хода дважды удовлетворяет условиям NMP
     // (depth>=3, не шах, static eval >= beta, непешечный материал), но
     // allow_null=false. При мутанте allow_null=false -> true меняются nodes
-    // (корректно 53393), score == 6 совпадает.
+    // (корректно 51699), score == 6 совпадает.
     {
         Position dn_pos;
         CHECK(dn_pos.set("2k3r1/pp3ppp/8/8/8/8/PP3PPP/2K3R1 w - - 0 1"));
@@ -2101,7 +2228,7 @@ void test_search() {
         const SearchResult dn_res = search(dn_pos, dn_limits, dn_stop, tt_dn);
         CHECK(dn_res.depth == 8);
         CHECK(dn_res.score == 6);
-        CHECK(dn_res.nodes == 53393);
+        CHECK(dn_res.nodes == 51699);
     }
 
     // TT: корневая запись EXACT с корректным best/rule50, дочерние записи
@@ -2290,10 +2417,11 @@ void test_search() {
     }
     {
         // C2+C4: одна позиция ловит оба гарда (rule50 92 base, после четырёх
-        // тихих полуходов 96). На текущем порядке ходов корректно:
-        // 0/c1c6/15453. Мутант futility-гарда rule50<100 падает по best и
-        // nodes (score=0 совпадает), мутант NMP-гарда rule50<90 падает по
-        // score, best и nodes.
+        // тихих полуходов 96). На текущем порядке ходов и SEE корректно:
+        // score=0/best=e4d4/nodes=12964. Мутант futility-гарда rule50<100
+        // даёт score=0/best=e2c2/nodes=8601 (падает по best и nodes), мутант
+        // NMP-гарда rule50<90 — score=660/best=c1c7/nodes=17800 (падает по
+        // score, best и nodes).
         // Ходы играются на живой позиции, чтобы история повторений
         // совпала с фаззинговой (поиск читает history_states).
         Position fifty_pos;
@@ -2311,8 +2439,8 @@ void test_search() {
         const SearchResult fifty_res = search(fifty_pos, fifty_limits, fifty_stop, tt_fifty_guard);
         CHECK(fifty_res.depth == 6);
         CHECK(fifty_res.score == 0);
-        CHECK(fifty_res.best == fifty_pos.move_from_uci("c1c6"));
-        CHECK(fifty_res.nodes == 15453);
+        CHECK(fifty_res.best == fifty_pos.move_from_uci("e4d4"));
+        CHECK(fifty_res.nodes == 12964);
         CHECK(fifty_res.best != MOVE_NONE && fifty_pos.is_legal(fifty_res.best));
     }
     {
@@ -2321,8 +2449,8 @@ void test_search() {
         // дважды+, и тихий futility-ход на глубине 1 в неё проверяем.
         // На depth 6 ветка гарда недостижима, поэтому глубина 6 ничего не
         // различает; на depth 7 гард срабатывает 3 раза. На текущем порядке
-        // ходов корректно: score=480, best=g1h1, nodes=3890; мутант без
-        // гарда даёт nodes=3496 (score/best совпадают).
+        // ходов и SEE корректно: score=480, best=g1h1, nodes=3664; мутант без
+        // гарда даёт другое число узлов (score/best совпадают).
         Position rep_pos;
         CHECK(rep_pos.set("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"));
         for (const char* uci : {"b4b1", "c7c5", "b1g1", "h5h7", "g1c1", "h7h8", "c1g1", "h8h7",
@@ -2339,7 +2467,7 @@ void test_search() {
         CHECK(rep_res.depth == 7);
         CHECK(rep_res.score == 480);
         CHECK(rep_res.best == rep_pos.move_from_uci("g1h1"));
-        CHECK(rep_res.nodes == 3890);
+        CHECK(rep_res.nodes == 3664);
         CHECK(rep_res.best != MOVE_NONE && rep_pos.is_legal(rep_res.best));
     }
 
@@ -2372,8 +2500,8 @@ void test_search() {
     }
 
     // Дискриминирующая регрессия aspiration: на этой позиции поиск с окном
-    // ±25 на глубине >= 5 на текущем порядке ходов даёт
-    // score=42/nodes=7672; при отключённом aspiration мутант даёт другие
+    // ±25 на глубине >= 5 на текущем порядке ходов и SEE даёт
+    // score=42/nodes=6072; при отключённом aspiration мутант даёт другие
     // nodes/score. Стартовая позиция из блока выше такого различия не даёт.
     {
         Position asp2_pos;
@@ -2385,27 +2513,97 @@ void test_search() {
         const SearchResult asp2_res = search(asp2_pos, asp2_limits, asp2_stop, tt_asp2);
         CHECK(asp2_res.depth == 6);
         CHECK(asp2_res.score == 42);
-        CHECK(asp2_res.nodes == 7672);
+        CHECK(asp2_res.nodes == 6072);
     }
 
     // Дискриминирующая регрессия aspiration fail-high: на этой позиции
     // на глубине 6 поиск выходит за search_beta и после re-search получает
-    // score=358/best=c2c3/nodes=18842. Мутант, оставляющий только
-    // fail-low ветку, падает по nodes == 18842, а score == 358 и
-    // best == c2c3 совпадают.
+    // score=145/best=d7e5/nodes=29839. Мутант, оставляющий только
+    // fail-low ветку, даёт score=141/nodes=11676 (best == d7e5 совпадает),
+    // то есть ловится по score и nodes.
     {
         Position asp_fh_pos;
-        CHECK(asp_fh_pos.set("r1b1k2r/ppppqppp/2n5/4p3/2B1P3/5Q2/PPPP1PPP/RNB1K2R w KQkq - 4 7"));
+        CHECK(asp_fh_pos.set("4rrk1/pp1n3p/3q2pQ/2pP4/2P1P3/P7/1P3PP1/3RR1K1 b - - 7 9"));
         TranspositionTable tt_asp_fh(1);
         SearchLimits asp_fh_limits;
         asp_fh_limits.depth = 6;
         std::atomic<bool> asp_fh_stop{false};
         const SearchResult asp_fh_res = search(asp_fh_pos, asp_fh_limits, asp_fh_stop, tt_asp_fh);
         CHECK(asp_fh_res.depth == 6);
-        CHECK(asp_fh_res.score == 358);
-        CHECK(asp_fh_res.nodes == 18842);
-        CHECK(asp_fh_res.best == asp_fh_pos.move_from_uci("c2c3"));
+        CHECK(asp_fh_res.score == 145);
+        CHECK(asp_fh_res.nodes == 29839);
+        CHECK(asp_fh_res.best == asp_fh_pos.move_from_uci("d7e5"));
         CHECK(asp_fh_res.best != MOVE_NONE && asp_fh_pos.is_legal(asp_fh_res.best));
+    }
+
+    // SEE-сортировка и SEE-отсечения: на этой позиции Qxd5 — ядовитое взятие
+    // (ладья d5 защищена пешкой c6, SEE -400), а gxh5 — хорошее (SEE +100).
+    // Хорошие взятия идут выше тихих, плохие — ниже; точные
+    // score=390/best=d1e2/nodes=2963 фиксируют порядок и отсечения.
+    {
+        Position see_order_pos;
+        CHECK(see_order_pos.set("4k3/8/2p5/3r1p1p/6P1/8/8/3QK3 w - - 0 1"));
+        const Move bad_capture = see_order_pos.move_from_uci("d1d5");
+        const Move good_capture = see_order_pos.move_from_uci("g4h5");
+        CHECK(bad_capture != MOVE_NONE && good_capture != MOVE_NONE);
+        CHECK(see(see_order_pos, bad_capture) == -400);
+        CHECK(see(see_order_pos, good_capture) == 100);
+        TranspositionTable tt_see_order(1);
+        SearchLimits see_order_limits;
+        see_order_limits.depth = 5;
+        std::atomic<bool> see_order_stop{false};
+        const SearchResult see_order_res =
+            search(see_order_pos, see_order_limits, see_order_stop, tt_see_order);
+        CHECK(see_order_res.depth == 5);
+        CHECK(see_order_res.score == 390);
+        CHECK(see_order_res.best == see_order_pos.move_from_uci("d1e2"));
+        CHECK(see_order_res.nodes == 2963);
+        CHECK(see_order_res.best != MOVE_NONE && see_order_pos.is_legal(see_order_res.best));
+    }
+
+    // SEE-отсечение плохих взятий в qsearch: у белых единственное взятие
+    // Qxd5 (SEE -800, пешка c6 защищает d5; при взятии ферзь теряется).
+    // На depth 3 с SEE-отсечением корректно score=816/nodes=1662; мутант без
+    // SEE-отсечения в qsearch даёт nodes=1716 (score/best совпадают),
+    // дискриминатор — nodes.
+    {
+        Position see_qsearch_pos;
+        CHECK(see_qsearch_pos.set("4k3/8/2p5/3p4/8/8/8/3QK3 w - - 0 1"));
+        const Move bad_capture = see_qsearch_pos.move_from_uci("d1d5");
+        CHECK(bad_capture != MOVE_NONE && see(see_qsearch_pos, bad_capture) == -800);
+        TranspositionTable tt_see_qsearch(1);
+        SearchLimits see_qsearch_limits;
+        see_qsearch_limits.depth = 3;
+        std::atomic<bool> see_qsearch_stop{false};
+        const SearchResult see_qsearch_res =
+            search(see_qsearch_pos, see_qsearch_limits, see_qsearch_stop, tt_see_qsearch);
+        CHECK(see_qsearch_res.depth == 3);
+        CHECK(see_qsearch_res.score == 816);
+        CHECK(see_qsearch_res.nodes == 1662);
+        CHECK(see_qsearch_res.best != MOVE_NONE && see_qsearch_pos.is_legal(see_qsearch_res.best));
+    }
+
+    // SEE-отсечения в negamax реально срабатывают внутри дерева: после
+    // тихого хода белых чёрные могут взять Rxd4 (пешка d4 защищена c3,
+    // SEE = -400), а на малых глубинах встречаются и тихие подбои с SEE
+    // ниже -100*depth. На depth 5 корректно score=-341/best=e1e2/nodes=1035;
+    // мутант без отсечения плохих взятий даёт nodes=1049, без отсечения
+    // тихих ходов — 1042, без обоих — 1056 (score/best совпадают). SEE
+    // считается до do_move на исходной позиции; иначе оба отсечения мертвы.
+    {
+        Position see_negamax_pos;
+        CHECK(see_negamax_pos.set("3rk3/8/8/8/3P4/2P5/8/4K3 w - - 0 1"));
+        TranspositionTable tt_see_negamax(1);
+        SearchLimits see_negamax_limits;
+        see_negamax_limits.depth = 5;
+        std::atomic<bool> see_negamax_stop{false};
+        const SearchResult see_negamax_res =
+            search(see_negamax_pos, see_negamax_limits, see_negamax_stop, tt_see_negamax);
+        CHECK(see_negamax_res.depth == 5);
+        CHECK(see_negamax_res.score == -341);
+        CHECK(see_negamax_res.best == see_negamax_pos.move_from_uci("e1e2"));
+        CHECK(see_negamax_res.nodes == 1035);
+        CHECK(see_negamax_res.best != MOVE_NONE && see_negamax_pos.is_legal(see_negamax_res.best));
     }
 }
 
@@ -2660,6 +2858,7 @@ int main(int argc, char** argv) {
         test_soft_gate();
         test_lmr_reduction();
         test_check_extension();
+        test_see();
         test_known_draw_pv();
         test_search();
         run_perft_cases(kQuickPerft, sizeof(kQuickPerft) / sizeof(kQuickPerft[0]));
@@ -2675,6 +2874,7 @@ int main(int argc, char** argv) {
         test_soft_gate();
         test_lmr_reduction();
         test_check_extension();
+        test_see();
         test_known_draw_pv();
         test_search();
         run_perft_cases(kQuickPerft, sizeof(kQuickPerft) / sizeof(kQuickPerft[0]));
