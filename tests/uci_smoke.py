@@ -3793,6 +3793,32 @@ def main() -> int:
         engine.send("isready")
         engine.expect_prefix("readyok", 10.0)
 
+        # Перенос истории поиска между position/go и сброс на ucinewgame:
+        # свежий state -> depth 4 startpos nodes 344; setoption Hash меняет
+        # только TT (state сохраняется, затухает один раз) -> 316; после
+        # ucinewgame (state и TT очищены) -> снова 344.
+        def depth4_nodes() -> int:
+            engine.send("position startpos")
+            engine.send("go depth 4")
+            line, seen = engine.wait_line(bestmove_predicate, 10.0, "bestmove depth 4 state")
+            assert_legal_bestmove(engine, line)
+            depth4 = [s for s in seen if s.startswith("info depth 4 ")]
+            assert depth4, seen
+            nodes = info_nodes([depth4[-1]])
+            assert len(nodes) == 1, depth4[-1]
+            engine.assert_no_extra_bestmove(0.02)
+            return nodes[0]
+
+        assert depth4_nodes() == 344
+        engine.send("setoption name Hash value 8")
+        engine.send("isready")
+        engine.expect_prefix("readyok", 10.0)
+        assert depth4_nodes() == 316
+        engine.send("ucinewgame")
+        engine.send("isready")
+        engine.expect_prefix("readyok", 10.0)
+        assert depth4_nodes() == 344
+
         # setoption/ucinewgame во время go infinite не должны гоняться с TT:
         # поток поиска обязан остановиться до изменения таблицы.
         engine.send("position startpos")

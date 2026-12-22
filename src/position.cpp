@@ -107,6 +107,7 @@ void Position::clear_board() {
     rule50_ = 0;
     fullmove_ = 1;
     key_ = 0;
+    last_move_ = MOVE_NONE;
     states_.clear();
 }
 
@@ -492,7 +493,9 @@ void Position::make_move(Move m) {
     state.rule50 = rule50_;
     state.fullmove = fullmove_;
     state.captured = NO_PIECE;
+    state.prev_move = last_move_;
     states_.push_back(state);
+    last_move_ = m;
 
     // Старый en passant и старые права уходят из ключа.
     if (ep_ != NO_SQUARE && ep_is_capturable()) {
@@ -605,6 +608,7 @@ void Position::unmake_move(Move m) {
     rule50_ = state.rule50;
     fullmove_ = state.fullmove;
     key_ = state.key;
+    last_move_ = state.prev_move;
 
 #ifdef PIKE_VERIFY
     assert(key_ == compute_key());
@@ -619,7 +623,9 @@ void Position::make_null() {
     state.rule50 = rule50_;
     state.fullmove = fullmove_;
     state.captured = NO_PIECE;
+    state.prev_move = last_move_;
     states_.push_back(state);
+    last_move_ = MOVE_NONE;
 
     if (ep_ != NO_SQUARE && ep_is_capturable()) {
         key_ ^= Zobrist::en_passant[file_of(ep_)];
@@ -649,6 +655,7 @@ void Position::unmake_null() {
     rule50_ = state.rule50;
     fullmove_ = state.fullmove;
     key_ = state.key;
+    last_move_ = state.prev_move;
 
 #ifdef PIKE_VERIFY
     assert(key_ == compute_key());

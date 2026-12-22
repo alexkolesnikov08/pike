@@ -4,6 +4,7 @@
 #include "position.h"
 #include "tt.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -177,9 +178,90 @@ int lmp_move_limit(int depth) noexcept;
 bool lmp_prune(int legal, int depth, int ply, bool pv_node, bool in_check, int rule50, bool quiet,
                bool gives_check) noexcept;
 
+// Предел ply поиска (стек MovePickerWorkspace/killers/PV). Совпадает с
+// прежним MAX_PLY в search.cpp; ply >= kMaxSearchPly - 1 обрабатывается как
+// горизонт.
+constexpr int kMaxSearchPly = 128;
+
+// Масштаб и потолок history-gravity: entry += bonus - entry * |bonus| / 16384.
+// Фиксированная точка при постоянном бонусе — ±16384; бонус depth*depth при
+// kMaxSearchDepth=128 тоже <= 16384. Значения таблиц насыщаются в
+// [-kHistoryMax, kHistoryMax], поэтому переполнение int невозможно.
+constexpr int kHistoryMax = 16384;
+
+// Размер ключа continuation history: (тип фигуры, клетка назначения).
+// Тип фигуры — PieceType (0..5), клетка — 0..63, всего 384 значения.
+constexpr int kContKeyCount = PIECE_TYPE_NB * SQUARE_NB;
+
+// Gravity-обновление записи history. Входные entry/bonus зажимаются в
+// [-kHistoryMax, kHistoryMax], арифметика в 64 битах (без UB на INT_MIN/INT_MAX),
+// результат тоже насыщается в [-kHistoryMax, kHistoryMax]. Чистая функция.
+int history_gravity_update(int entry, int bonus) noexcept;
+
+// Затухание history между поисками: деление на 2 с усечением к нулю
+// (детерминированно, без переполнения даже на INT_MIN). Чистая функция.
+int history_decay(int value) noexcept;
+
+// Переносимое между вызовами search() состояние эвристик порядка ходов:
+// killers, history, countermove и continuation history. Владелец (UCI) держит
+// его между ходами и сбрасывает на ucinewgame; search() без явного состояния
+// создаёт свежее локальное (удобно для изолированных тестов).
+class SearchState {
+  public:
+    SearchState();
+
+    // Полный сброс: killers/history/countermove/continuation обнуляются.
+    // Вызывается на ucinewgame; новый SearchState эквивалентен clear().
+    void clear() noexcept;
+
+    // Затухание в начале нового поиска (ровно один раз на search()):
+    // history и continuation делятся на 2, у killers остаётся только первый
+    // слот (второй очищается). Countermove не затухает — записи перезаписываются
+    // при beta cutoff. Не вызывается между итерациями внутри одного поиска.
+    void decay() noexcept;
+
+    Move killer(int ply, int slot) const noexcept;
+    // Записать killer: m становится первым, прежний первый сдвигается во
+    // второй; дубль первого не сдвигает слоты.
+    void record_killer(int ply, Move m) noexcept;
+
+    int history(Color c, Square from, Square to) const noexcept;
+    // Gravity-обновление history[color][from][to] на bonus.
+    void update_history(Color c, Square from, Square to, int bonus) noexcept;
+    const int (*history_slice(Color c) const noexcept)[SQUARE_NB];
+
+    // Countermove по предыдущему ходу соперника: ключ (цвет предыдущего
+    // хода, from, to). Хранит ответный ход стороны, которой теперь ходить.
+    Move countermove(Color prev_mover, Square from, Square to) const noexcept;
+    void set_countermove(Color prev_mover, Square from, Square to, Move reply) noexcept;
+
+    // Continuation history: slot 0 — предыдущий ход, slot 1 — ход через один.
+    // Ключи prev_key/cur_key — (тип фигуры * 64 + to), вне [0, kContKeyCount)
+    // чтение возвращает 0, запись игнорируется (без выхода за границы).
+    int continuation(int slot, int prev_key, int cur_key) const noexcept;
+    void update_continuation(int slot, int prev_key, int cur_key, int bonus) noexcept;
+    // Срез таблицы для фиксированного prev_key (kContKeyCount int): nullptr
+    // при недопустимом slot/prev_key. Используется MovePicker для сортировки.
+    const int* continuation_slice(int slot, int prev_key) const noexcept;
+
+    bool has_any_history() const noexcept;
+    bool has_any_countermove() const noexcept;
+    bool has_any_continuation() const noexcept;
+
+  private:
+    int history_[COLOR_NB][SQUARE_NB][SQUARE_NB]{};
+    Move countermove_[COLOR_NB][SQUARE_NB][SQUARE_NB]{};
+    std::array<std::array<Move, 2>, kMaxSearchPly> killers_{};
+    // 2 слота * kContKeyCount * kContKeyCount записей (плоско, ~1.2 МБ).
+    std::vector<int> continuation_;
+};
+
 // Поиск работает с копией позиции. stop читается из другого потока.
+// state == nullptr — свежее локальное SearchState на один вызов (история не
+// переносится); state != nullptr — эвристики затухают в начале поиска и
+// обновляются на месте, оставаясь доступными для следующих вызовов.
 SearchResult search(Position pos, const SearchLimits& limits, const std::atomic<bool>& stop,
                     TranspositionTable& tt, const SearchInfoCallback& on_info = {},
-                    const SearchElapsedCallback& elapsed_ms_fn = {});
+                    const SearchElapsedCallback& elapsed_ms_fn = {}, SearchState* state = nullptr);
 
 } // namespace pike

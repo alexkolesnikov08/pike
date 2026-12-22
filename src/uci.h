@@ -2,6 +2,7 @@
 #pragma once
 
 #include "position.h"
+#include "search.h"
 #include "tt.h"
 
 #include <atomic>
@@ -70,6 +71,9 @@ class UCI {
     std::mutex bestmove_mutex_;
     std::mutex output_mutex_;
     TranspositionTable tt_;
+    // Переносимое между ходами состояние эвристик поиска; сбрасывается на
+    // ucinewgame, сохраняется между position/go без ucinewgame.
+    SearchState search_state_;
 };
 
 } // namespace pike

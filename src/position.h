@@ -61,6 +61,9 @@ class Position {
     Square ep_square() const { return ep_; }
     int rule50() const { return rule50_; }
     int fullmove() const { return fullmove_; }
+    // Последний реальный ход, сделанный в позиции (MOVE_NONE в начале партии
+    // и после null-хода). Нужен поиску для countermove/continuation history.
+    Move last_move() const { return last_move_; }
 
     // Хэшируется ли текущий en passant: только если пешка соперника может
     // действительно взять на проходе.
@@ -76,6 +79,7 @@ class Position {
         int rule50 = 0;
         int fullmove = 1;
         Piece captured = NO_PIECE;
+        Move prev_move = MOVE_NONE;
     };
 
     void clear_board();
@@ -92,6 +96,7 @@ class Position {
     int rule50_;
     int fullmove_;
     Key key_;
+    Move last_move_ = MOVE_NONE;
 
     // История для unmake. Хранит состояние до хода.
     std::vector<StateInfo> states_;

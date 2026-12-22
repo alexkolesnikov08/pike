@@ -289,7 +289,8 @@ void UCI::start_search(const Limits& limits) {
             });
         }
 
-        const SearchResult result = search(snapshot, search_limits, stop_, tt_, on_info);
+        const SearchResult result =
+            search(snapshot, search_limits, stop_, tt_, on_info, {}, &search_state_);
 
         // UCI: в режиме infinite bestmove уходит только после stop, кроме
         // ponder+infinite после ponderhit: поиск там уже стартовал по
@@ -548,6 +549,7 @@ bool UCI::process_line(const std::string& line) {
     } else if (command == "ucinewgame") {
         stop_search(false);
         tt_.clear();
+        search_state_.clear();
     } else if (command == "ponderhit") {
         {
             std::lock_guard<std::mutex> lock(wait_mutex_);

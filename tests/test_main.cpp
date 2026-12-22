@@ -442,6 +442,37 @@ void test_tt_and_null_move() {
         CHECK(states.back().castling != states[states.size() - 2].castling);
     }
 
+    // last_move(): обновляется реальными ходами, переживает unmake/null и
+    // сбрасывается на MOVE_NONE при set(FEN), null и возврате в начало.
+    {
+        Position last;
+        CHECK(last.set(START_FEN));
+        CHECK(last.last_move() == MOVE_NONE);
+        const Move e2e4 = last.move_from_uci("e2e4");
+        CHECK(e2e4 != MOVE_NONE && last.is_legal(e2e4));
+        last.make_move(e2e4);
+        CHECK(last.last_move() == e2e4);
+        const Move e7e5 = last.move_from_uci("e7e5");
+        CHECK(e7e5 != MOVE_NONE);
+        // Проверка легальности (make/unmake на копии состояния) не меняет
+        // последний ход.
+        CHECK(last.is_legal(e7e5));
+        CHECK(last.last_move() == e2e4);
+        last.make_move(e7e5);
+        CHECK(last.last_move() == e7e5);
+        last.make_null();
+        CHECK(last.last_move() == MOVE_NONE);
+        last.unmake_null();
+        CHECK(last.last_move() == e7e5);
+        last.unmake_move(e7e5);
+        CHECK(last.last_move() == e2e4);
+        last.unmake_move(e2e4);
+        CHECK(last.last_move() == MOVE_NONE);
+        last.make_move(e2e4);
+        CHECK(last.set("4k3/8/8/8/8/8/8/4K3 w - - 0 1"));
+        CHECK(last.last_move() == MOVE_NONE);
+    }
+
     // Null move: меняет сторону/EP, увеличивает rule50, ключ пересчитывается,
     // unmake всё возвращает.
     Position pos;
@@ -1114,6 +1145,198 @@ void test_iir() {
                           false));
 }
 
+void test_history_gravity() {
+    // Gravity-обновление: entry += bonus - entry*|bonus|/kHistoryMax, клампы
+    // входа/бонуса/результата; формула детерминированная и без переполнений.
+    CHECK(history_gravity_update(0, 0) == 0);
+    CHECK(history_gravity_update(0, 100) == 100);
+    CHECK(history_gravity_update(0, -100) == -100);
+    // Затухающий шаг: 8192 + 8192 - 8192*8192/16384 = 12288.
+    CHECK(history_gravity_update(8192, 8192) == 12288);
+    CHECK(history_gravity_update(8192, -8192) == -4096);
+    CHECK(history_gravity_update(-8192, 8192) == 4096);
+    CHECK(history_gravity_update(-8192, -8192) == -12288);
+    // Малый бонус: 10000 + 100 - 10000*100/16384(=61) = 10039.
+    CHECK(history_gravity_update(10000, 100) == 10039);
+    // Фиксированные точки ±kHistoryMax: положительный/отрицательный бонус у
+    // потолка не выводит запись за диапазон.
+    CHECK(history_gravity_update(kHistoryMax, 100) == kHistoryMax);
+    CHECK(history_gravity_update(-kHistoryMax, -100) == -kHistoryMax);
+    CHECK(history_gravity_update(kHistoryMax, 8192) == kHistoryMax);
+    CHECK(history_gravity_update(-kHistoryMax, -8192) == -kHistoryMax);
+    // Края int: |INT_MIN| в 64 битах, произведение не переполняется, результат
+    // насыщается в [-kHistoryMax, kHistoryMax].
+    CHECK(history_gravity_update(INT_MAX, INT_MAX) == kHistoryMax);
+    CHECK(history_gravity_update(INT_MIN, INT_MIN) == -kHistoryMax);
+    CHECK(history_gravity_update(INT_MAX, INT_MIN) == -kHistoryMax);
+    CHECK(history_gravity_update(INT_MIN, INT_MAX) == kHistoryMax);
+    CHECK(history_gravity_update(0, 50000) == kHistoryMax);
+    CHECK(history_gravity_update(0, -50000) == -kHistoryMax);
+    CHECK(history_gravity_update(0, INT_MIN) == -kHistoryMax);
+    // Затухание между поисками: деление на 2 с усечением к нулю.
+    CHECK(history_decay(0) == 0);
+    CHECK(history_decay(100) == 50);
+    CHECK(history_decay(101) == 50);
+    CHECK(history_decay(-101) == -50);
+    CHECK(history_decay(1) == 0);
+    CHECK(history_decay(-1) == 0);
+    CHECK(history_decay(kHistoryMax) == kHistoryMax / 2);
+    CHECK(history_decay(INT_MIN) == INT_MIN / 2);
+    CHECK(history_decay(INT_MAX) == INT_MAX / 2);
+}
+
+void test_search_state() {
+    SearchState state;
+    CHECK(!state.has_any_history());
+    CHECK(!state.has_any_countermove());
+    CHECK(!state.has_any_continuation());
+    for (int slot = 0; slot < 2; ++slot) {
+        CHECK(state.killer(0, slot) == MOVE_NONE);
+        CHECK(state.killer(kMaxSearchPly - 1, slot) == MOVE_NONE);
+        CHECK(state.killer(-1, slot) == MOVE_NONE);
+        CHECK(state.killer(kMaxSearchPly, slot) == MOVE_NONE);
+    }
+    CHECK(state.killer(0, -1) == MOVE_NONE);
+    CHECK(state.killer(0, 2) == MOVE_NONE);
+
+    const Square e2 = make_square(FILE_E, RANK_2);
+    const Square e4 = make_square(FILE_E, RANK_4);
+    const Square d2 = make_square(FILE_D, RANK_2);
+    const Square d4 = make_square(FILE_D, RANK_4);
+    const Square g1 = make_square(FILE_G, RANK_1);
+    const Square f3 = make_square(FILE_F, RANK_3);
+    const Square e7 = make_square(FILE_E, RANK_7);
+    const Square e5 = make_square(FILE_E, RANK_5);
+    const Square d7 = make_square(FILE_D, RANK_7);
+    const Square d5 = make_square(FILE_D, RANK_5);
+
+    // History: gravity-обновления (положительное/отрицательное), цвет
+    // разделён, невалидные координаты игнорируются.
+    state.update_history(WHITE, e2, e4, 100);
+    CHECK(state.history(WHITE, e2, e4) == 100);
+    CHECK(state.history(BLACK, e2, e4) == 0);
+    state.update_history(WHITE, e2, e4, 8192);
+    CHECK(state.history(WHITE, e2, e4) == 8242); // 100+8192-100*8192/16384
+    state.update_history(WHITE, d2, d4, -100);
+    CHECK(state.history(WHITE, d2, d4) == -100);
+    state.update_history(BLACK, d2, d4, INT_MAX);
+    CHECK(state.history(BLACK, d2, d4) == kHistoryMax);
+    state.update_history(WHITE, -1, e4, 500);
+    state.update_history(WHITE, e2, SQUARE_NB, 500);
+    state.update_history(static_cast<Color>(2), e2, e4, 500);
+    CHECK(state.history(WHITE, e2, e4) == 8242);
+    CHECK(state.history(WHITE, -1, e4) == 0);
+    CHECK(state.history(WHITE, e2, SQUARE_NB) == 0);
+    CHECK(state.has_any_history());
+
+    // Killers: сдвиг при новом ходе, дубль первого не сдвигает слоты,
+    // невалидный ply/ход игнорируется.
+    const Move killer_m1 = make_move(e2, e4);
+    const Move killer_m2 = make_move(d2, d4);
+    state.record_killer(3, killer_m1);
+    CHECK(state.killer(3, 0) == killer_m1);
+    CHECK(state.killer(3, 1) == MOVE_NONE);
+    state.record_killer(3, killer_m2);
+    CHECK(state.killer(3, 0) == killer_m2);
+    CHECK(state.killer(3, 1) == killer_m1);
+    state.record_killer(3, killer_m2);
+    CHECK(state.killer(3, 0) == killer_m2);
+    CHECK(state.killer(3, 1) == killer_m1);
+    state.record_killer(-1, killer_m1);
+    state.record_killer(kMaxSearchPly, killer_m1);
+    state.record_killer(4, MOVE_NONE);
+    CHECK(state.killer(-1, 0) == MOVE_NONE);
+    CHECK(state.killer(4, 0) == MOVE_NONE);
+
+    // Countermove: таблица по (цвет предыдущего хода, from, to), цвета не
+    // смешиваются, невалидные координаты не пишутся.
+    const Move cm_reply = make_move(g1, f3);
+    state.set_countermove(BLACK, e7, e5, cm_reply);
+    CHECK(state.countermove(BLACK, e7, e5) == cm_reply);
+    CHECK(state.countermove(WHITE, e7, e5) == MOVE_NONE);
+    CHECK(state.countermove(BLACK, d7, d5) == MOVE_NONE);
+    state.set_countermove(BLACK, -1, e5, cm_reply);
+    state.set_countermove(static_cast<Color>(2), e7, e5, cm_reply);
+    CHECK(state.countermove(BLACK, -1, e5) == MOVE_NONE);
+    CHECK(state.countermove(BLACK, e7, e5) == cm_reply);
+    CHECK(state.has_any_countermove());
+
+    // Continuation history: двумерная плоская таблица (slot, prev_key,
+    // cur_key); границы [0, kContKeyCount) проверяются на чтении/записи,
+    // срез начинается с cur_key и содержит ровно kContKeyCount значений.
+    const int prev_key = KNIGHT * SQUARE_NB + f3;
+    const int cur_key = PAWN * SQUARE_NB + e4;
+    CHECK(prev_key >= 0 && prev_key < kContKeyCount);
+    CHECK(cur_key >= 0 && cur_key < kContKeyCount);
+    state.update_continuation(0, prev_key, cur_key, 8192);
+    CHECK(state.continuation(0, prev_key, cur_key) == 8192);
+    CHECK(state.continuation(1, prev_key, cur_key) == 0);
+    state.update_continuation(0, prev_key, cur_key, 8192);
+    CHECK(state.continuation(0, prev_key, cur_key) == 12288);
+    state.update_continuation(1, prev_key, cur_key, -100);
+    CHECK(state.continuation(1, prev_key, cur_key) == -100);
+    const int* slice = state.continuation_slice(0, prev_key);
+    CHECK(slice != nullptr);
+    if (slice != nullptr) {
+        CHECK(slice[cur_key] == 12288);
+        CHECK(slice[0] == 0);
+        CHECK(slice[kContKeyCount - 1] == 0);
+    }
+    CHECK(state.continuation_slice(0, -1) == nullptr);
+    CHECK(state.continuation_slice(0, kContKeyCount) == nullptr);
+    CHECK(state.continuation_slice(-1, prev_key) == nullptr);
+    CHECK(state.continuation_slice(2, prev_key) == nullptr);
+    CHECK(state.continuation(-1, prev_key, cur_key) == 0);
+    CHECK(state.continuation(2, prev_key, cur_key) == 0);
+    CHECK(state.continuation(0, -1, cur_key) == 0);
+    CHECK(state.continuation(0, kContKeyCount, cur_key) == 0);
+    CHECK(state.continuation(0, prev_key, -1) == 0);
+    CHECK(state.continuation(0, prev_key, kContKeyCount) == 0);
+    state.update_continuation(0, -1, cur_key, 500);
+    state.update_continuation(0, kContKeyCount, cur_key, 500);
+    state.update_continuation(0, prev_key, kContKeyCount, 500);
+    state.update_continuation(2, prev_key, cur_key, 500);
+    CHECK(state.continuation(0, prev_key, cur_key) == 12288);
+    CHECK(state.has_any_continuation());
+
+    // Затухание: history/continuation делятся на 2 (включая отрицательные),
+    // killers теряют второй слот, countermove сохраняется.
+    SearchState decay_state;
+    const Square a1 = make_square(FILE_A, RANK_1);
+    const Square a2 = make_square(FILE_A, RANK_2);
+    const Square a3 = make_square(FILE_A, RANK_3);
+    const Square b1 = make_square(FILE_B, RANK_1);
+    const Square b2 = make_square(FILE_B, RANK_2);
+    const Square b3 = make_square(FILE_B, RANK_3);
+    decay_state.update_history(WHITE, a1, a2, 100);
+    decay_state.update_history(WHITE, b1, b2, -101);
+    decay_state.update_continuation(0, prev_key, cur_key, 100);
+    decay_state.update_continuation(1, prev_key, cur_key, -101);
+    decay_state.record_killer(2, killer_m1);
+    decay_state.record_killer(2, killer_m2);
+    decay_state.set_countermove(BLACK, e7, e5, cm_reply);
+    decay_state.decay();
+    CHECK(decay_state.history(WHITE, a1, a2) == 50);
+    CHECK(decay_state.history(WHITE, b1, b2) == -50);
+    CHECK(decay_state.continuation(0, prev_key, cur_key) == 50);
+    CHECK(decay_state.continuation(1, prev_key, cur_key) == -50);
+    CHECK(decay_state.killer(2, 0) == killer_m2);
+    CHECK(decay_state.killer(2, 1) == MOVE_NONE);
+    CHECK(decay_state.countermove(BLACK, e7, e5) == cm_reply);
+
+    // clear() (ucinewgame/новое состояние) обнуляет все таблицы.
+    decay_state.clear();
+    CHECK(!decay_state.has_any_history());
+    CHECK(!decay_state.has_any_countermove());
+    CHECK(!decay_state.has_any_continuation());
+    CHECK(decay_state.history(WHITE, a1, a2) == 0);
+    CHECK(decay_state.history(WHITE, b1, b2) == 0);
+    CHECK(decay_state.continuation(0, prev_key, cur_key) == 0);
+    CHECK(decay_state.killer(2, 0) == MOVE_NONE);
+    CHECK(decay_state.killer(2, 1) == MOVE_NONE);
+    CHECK(decay_state.countermove(BLACK, e7, e5) == MOVE_NONE);
+}
+
 void test_see() {
     Position pos;
 
@@ -1470,6 +1693,178 @@ void test_movepicker() {
             CHECK(move_flag(m) == PROMOTION || move_flag(m) == EN_PASSANT ||
                   pos.piece_on(to_sq(m)) != NO_PIECE);
         }
+    }
+}
+
+void test_movepicker_heuristics() {
+    auto collect = [](MovePicker& picker) {
+        std::vector<Move> order;
+        for (Move m = picker.next(); m != MOVE_NONE; m = picker.next()) {
+            order.push_back(m);
+        }
+        return order;
+    };
+
+    Position pos;
+    CHECK(pos.set("4k3/8/8/8/8/8/4P3/4K3 w - - 0 1"));
+    const Move e2e3 = pos.move_from_uci("e2e3");
+    const Move e2e4 = pos.move_from_uci("e2e4");
+    const Move e1d1 = pos.move_from_uci("e1d1");
+    const Move e1d2 = pos.move_from_uci("e1d2");
+    const Move e1f1 = pos.move_from_uci("e1f1");
+    const Move e1f2 = pos.move_from_uci("e1f2");
+    CHECK(e2e3 != MOVE_NONE && e2e4 != MOVE_NONE && e1d1 != MOVE_NONE);
+    CHECK(e1d2 != MOVE_NONE && e1f1 != MOVE_NONE && e1f2 != MOVE_NONE);
+    CHECK(pos.is_legal(e2e3) && pos.is_legal(e2e4) && pos.is_legal(e1d1));
+    CHECK(pos.is_legal(e1d2) && pos.is_legal(e1f1) && pos.is_legal(e1f2));
+
+    int hist[SQUARE_NB][SQUARE_NB]{};
+    hist[from_sq(e1f2)][to_sq(e1f2)] = 500;
+
+    // Стадия Countermove: TT -> killer1 -> killer2 -> countermove -> тихие
+    // по history. Countermove не дублируется и идёт выше даже более
+    // приоритетного по history тихого хода.
+    {
+        MovePickerWorkspace ws;
+        MovePicker picker(ws, pos, MovePicker::Mode::All, e1d2, e1d1, e1f1, hist, e2e3);
+        const std::vector<Move> order = collect(picker);
+        CHECK(order.size() == 6);
+        CHECK(order[0] == e1d2);
+        CHECK(order[1] == e1d1);
+        CHECK(order[2] == e1f1);
+        CHECK(order[3] == e2e3);
+        CHECK(order[4] == e1f2);
+        CHECK(order[5] == e2e4);
+    }
+    // Countermove совпал с TT/killer, невалиден или не тихий — не выдаётся
+    // отдельной стадией и не дублируется (валидность и quiet-фильтр).
+    {
+        MovePickerWorkspace ws;
+        MovePicker picker(ws, pos, MovePicker::Mode::All, e1d2, e1d1, e1f1, hist, e1d1);
+        const std::vector<Move> order = collect(picker);
+        CHECK(order.size() == 6);
+        CHECK(std::count(order.begin(), order.end(), e1d1) == 1);
+        CHECK(order[3] == e1f2);
+        CHECK(std::count(order.begin(), order.end(), e2e3) == 1);
+    }
+    {
+        MovePickerWorkspace ws;
+        MovePicker picker(ws, pos, MovePicker::Mode::All, e1d2, e1d1, e1f1, hist, e1d2);
+        const std::vector<Move> order = collect(picker);
+        CHECK(order.size() == 6);
+        CHECK(std::count(order.begin(), order.end(), e1d2) == 1);
+        CHECK(order[3] == e1f2);
+    }
+    {
+        const Move bogus = make_move(SQ_E1, SQ_E1);
+        MovePickerWorkspace ws;
+        MovePicker picker(ws, pos, MovePicker::Mode::All, e1d2, e1d1, e1f1, hist, bogus);
+        const std::vector<Move> order = collect(picker);
+        CHECK(order.size() == 6);
+        CHECK(std::count(order.begin(), order.end(), bogus) == 0);
+        CHECK(order[3] == e1f2);
+    }
+    {
+        Position cpos;
+        CHECK(cpos.set("4k3/8/8/8/8/3p4/4P3/4K3 w - - 0 1"));
+        const Move capture = cpos.move_from_uci("e2d3");
+        CHECK(capture != MOVE_NONE && cpos.is_legal(capture));
+        int chist[SQUARE_NB][SQUARE_NB]{};
+        MovePickerWorkspace ws;
+        MovePicker picker(ws, cpos, MovePicker::Mode::All, MOVE_NONE, MOVE_NONE, MOVE_NONE, chist,
+                          capture);
+        const std::vector<Move> order = collect(picker);
+        CHECK(!order.empty());
+        CHECK(order[0] == capture);
+        CHECK(std::count(order.begin(), order.end(), capture) == 1);
+    }
+
+    // Continuation history: оценка тихого хода = history + cont1 + cont2 по
+    // ключу (тип фигуры*64 + to); при равенстве сохраняется индекс генерации.
+    {
+        int chist[SQUARE_NB][SQUARE_NB]{};
+        int cont1[kContKeyCount]{};
+        int cont2[kContKeyCount]{};
+        const auto key_of = [&](Move m) {
+            return int(type_of(pos.piece_on(from_sq(m)))) * SQUARE_NB + to_sq(m);
+        };
+        chist[from_sq(e1d1)][to_sq(e1d1)] = 250;
+        cont1[key_of(e2e3)] = 100;
+        cont1[key_of(e1f1)] = 300;
+        cont2[key_of(e1f1)] = 200;
+        cont2[key_of(e2e4)] = -50;
+        auto score_of = [&](Move m) {
+            return chist[from_sq(m)][to_sq(m)] + cont1[key_of(m)] + cont2[key_of(m)];
+        };
+        MoveList quiet_gen;
+        generate_pseudo_legal_quiet(pos, quiet_gen);
+        std::vector<Move> expected;
+        for (int i = 0; i < quiet_gen.size; ++i) {
+            expected.push_back(quiet_gen.moves[i]);
+        }
+        std::stable_sort(expected.begin(), expected.end(),
+                         [&](Move a, Move b) { return score_of(a) > score_of(b); });
+        MovePickerWorkspace ws;
+        MovePicker picker(ws, pos, MovePicker::Mode::All, MOVE_NONE, MOVE_NONE, MOVE_NONE, chist,
+                          MOVE_NONE, cont1, cont2);
+        const std::vector<Move> order = collect(picker);
+        CHECK(order == expected);
+        CHECK(order.size() == 6);
+        CHECK(order[0] == e1f1);
+        CHECK(order[1] == e1d1);
+        CHECK(order[2] == e2e3);
+        CHECK(order[5] == e2e4);
+        // Повторный прогон детерминирован.
+        MovePickerWorkspace ws2;
+        MovePicker picker2(ws2, pos, MovePicker::Mode::All, MOVE_NONE, MOVE_NONE, MOVE_NONE, chist,
+                           MOVE_NONE, cont1, cont2);
+        CHECK(collect(picker2) == order);
+    }
+
+    // CapturesOnly не трогает тихие стадии: countermove и continuation
+    // history не меняют выдачу тактических ходов (и не добавляют тихие).
+    {
+        Position cpos;
+        CHECK(cpos.set("4k3/8/8/8/8/3p4/4P3/4K3 w - - 0 1"));
+        const Move capture = cpos.move_from_uci("e2d3");
+        const Move quiet_cm = cpos.move_from_uci("e1d1");
+        CHECK(capture != MOVE_NONE && quiet_cm != MOVE_NONE);
+        CHECK(cpos.is_legal(capture) && cpos.is_legal(quiet_cm));
+        int chist[SQUARE_NB][SQUARE_NB]{};
+        int cont1[kContKeyCount]{};
+        int cont2[kContKeyCount]{};
+        for (int i = 0; i < kContKeyCount; ++i) {
+            cont1[i] = 1000;
+            cont2[i] = 1000;
+        }
+        MovePickerWorkspace ws_plain;
+        MovePicker plain(ws_plain, cpos, MovePicker::Mode::CapturesOnly, MOVE_NONE, MOVE_NONE,
+                         MOVE_NONE, chist);
+        const std::vector<Move> plain_order = collect(plain);
+        MovePickerWorkspace ws_extra;
+        MovePicker extra(ws_extra, cpos, MovePicker::Mode::CapturesOnly, MOVE_NONE, MOVE_NONE,
+                         MOVE_NONE, chist, quiet_cm, cont1, cont2);
+        const std::vector<Move> extra_order = collect(extra);
+        CHECK(extra_order == plain_order);
+        CHECK(!plain_order.empty());
+        CHECK(std::count(extra_order.begin(), extra_order.end(), quiet_cm) == 0);
+        CHECK(extra_order[0] == capture);
+        for (Move m : extra_order) {
+            CHECK(move_flag(m) == PROMOTION || move_flag(m) == EN_PASSANT ||
+                  cpos.piece_on(to_sq(m)) != NO_PIECE);
+        }
+    }
+
+    // Без тактических ходов CapturesOnly пуст даже при заданных countermove
+    // и continuation history.
+    {
+        int chist[SQUARE_NB][SQUARE_NB]{};
+        int cont1[kContKeyCount]{};
+        int cont2[kContKeyCount]{};
+        MovePickerWorkspace ws;
+        MovePicker picker(ws, pos, MovePicker::Mode::CapturesOnly, MOVE_NONE, MOVE_NONE, MOVE_NONE,
+                          chist, e2e3, cont1, cont2);
+        CHECK(collect(picker).empty());
     }
 }
 
@@ -2707,13 +3102,11 @@ void test_search() {
     // Дочерний negamax возвращал 0 с rep_dependent=false, и старый код
     // принимал это за NMP-cutoff. После фикса null-поиск там не
     // применяется и идут реальные ходы.
-    // На depth 6 stale-узел после null даёт ложный cutoff за 1 узел, и
-    // корректный перебор единственного хода тоже за 1 узел, поэтому depth 6
-    // не различает. На depth 8 с работающими SEE-сортировкой, SEE-отсечениями,
-    // RFP, razoring, LMP и IIR корректно nodes=17680 (TT 1 МБ; IIR уменьшает
-    // узлы с 180435), мутант
-    // opponent_has_move=true даёт другое число узлов. score/best на этом FEN
-    // совпадают даже на depth 12, дискриминатор только nodes.
+    // На depth 8 с работающими SEE-сортировкой, SEE-отсечениями,
+    // RFP, razoring, LMP, IIR и history/countermove/continuation корректно
+    // nodes=11974 (score=0; best=b7g2 задаётся порядком при равной оценке),
+    // мутант opponent_has_move=true даёт другое число узлов. score/best на
+    // этом FEN совпадают даже на depth 12, дискриминатор только nodes.
     {
         Position nmp_stale;
         CHECK(nmp_stale.set("2B4k/1q6/4Q1K1/8/8/8/8/8 b - - 0 1"));
@@ -2724,17 +3117,18 @@ void test_search() {
         const SearchResult nmp_stale_res =
             search(nmp_stale, nmp_stale_limits, nmp_stale_stop, tt_nmp_stale);
         CHECK(nmp_stale_res.depth == 8);
-        CHECK(nmp_stale_res.best == nmp_stale.move_from_uci("b7b1"));
+        CHECK(nmp_stale_res.best == nmp_stale.move_from_uci("b7g2"));
         CHECK(nmp_stale_res.score == 0);
-        CHECK(nmp_stale_res.nodes == 17680);
+        CHECK(nmp_stale_res.nodes == 11974);
     }
 
     // Регрессия запрета второго null подряд: на этой позиции на глубине 8
     // узел сразу после null-хода дважды удовлетворяет условиям NMP
     // (depth>=3, не шах, static eval >= beta, непешечный материал), но
-    // allow_null=false. На staged-порядке, с RFP, razoring и IIR корректно
-    // score == 2, best == c1d2, nodes == 23845; мутант allow_null=false -> true
-    // меняет score/best/nodes (до RFP было score == 7, nodes == 35979).
+    // allow_null=false. На staged-порядке с RFP, razoring, IIR и
+    // history/countermove/continuation корректно score == 6, best == c1d2,
+    // nodes == 16753; мутант allow_null=false -> true меняет
+    // score/best/nodes (до RFP было score == 7, nodes == 35979).
     {
         Position dn_pos;
         CHECK(dn_pos.set("2k3r1/pp3ppp/8/8/8/8/PP3PPP/2K3R1 w - - 0 1"));
@@ -2744,9 +3138,9 @@ void test_search() {
         std::atomic<bool> dn_stop{false};
         const SearchResult dn_res = search(dn_pos, dn_limits, dn_stop, tt_dn);
         CHECK(dn_res.depth == 8);
-        CHECK(dn_res.score == 2);
+        CHECK(dn_res.score == 6);
         CHECK(dn_res.best == dn_pos.move_from_uci("c1d2"));
-        CHECK(dn_res.nodes == 23845);
+        CHECK(dn_res.nodes == 16753);
         CHECK(dn_res.best != MOVE_NONE && dn_pos.is_legal(dn_res.best));
     }
 
@@ -2918,9 +3312,9 @@ void test_search() {
     {
         // C3: NMP-гард has_non_pawn_material. Позиция — только пешки и
         // короли (гарда нет, NMP запрещён корректно). На текущем порядке
-        // ходов и с RFP+LMP корректно: score=-6/best=e1e2/nodes=2187. Мутант
-        // без NMP-гарда даёт nodes=1496: score == -6 и best == e1e2 совпадают
-        // с корректными, ловится только по nodes.
+        // ходов с RFP+LMP и history-эвристиками корректно:
+        // score=-6/best=e1e2/nodes=2870. Мутант без NMP-гарда меняет nodes
+        // (score/best совпадают) — дискриминатор по nodes.
         Position pawn_pos;
         CHECK(pawn_pos.set("4k3/pppp4/8/8/8/8/PPPP4/4K3 w - - 0 1"));
         TranspositionTable tt_pawn_nmp(1);
@@ -2931,17 +3325,17 @@ void test_search() {
         CHECK(pawn_res.depth == 7);
         CHECK(pawn_res.score == -6);
         CHECK(pawn_res.best == pawn_pos.move_from_uci("e1e2"));
-        CHECK(pawn_res.nodes == 2187);
+        CHECK(pawn_res.nodes == 2870);
         CHECK(pawn_res.best != MOVE_NONE && pawn_pos.is_legal(pawn_res.best));
     }
     {
         // C2+C4: одна позиция ловит гарды rule50 futility/NMP/RFP (rule50 92
         // base, после четырёх тихих полуходов 96). На текущем порядке ходов,
-        // SEE, RFP, razoring и LMP корректно: score=0/best=e2c2/nodes=11095.
-        // Снятие RFP-гарда rule50<90 даёт score=660/best=c1c7/nodes=22858
-        // (падает по score, best и nodes); мутант futility-гарда меняет nodes
-        // на 8393 (score/best совпадают); мутант NMP-гарда даёт
-        // score=660/best=c1c7/nodes=16351.
+        // SEE, RFP, razoring, LMP и history-эвристиках корректно:
+        // score=0/best=c1c6/nodes=6530 (при равной нулевой оценке нескольких
+        // ходов лучший задаёт порядок). Снятие RFP-гарда rule50<90 меняет
+        // score/best/nodes (score и best расходятся с baseline); мутанты
+        // futility/NMP-гардов меняют nodes (score/best могут совпадать).
         // Ходы играются на живой позиции, чтобы история повторений
         // совпала с фаззинговой (поиск читает history_states).
         Position fifty_pos;
@@ -2959,8 +3353,8 @@ void test_search() {
         const SearchResult fifty_res = search(fifty_pos, fifty_limits, fifty_stop, tt_fifty_guard);
         CHECK(fifty_res.depth == 6);
         CHECK(fifty_res.score == 0);
-        CHECK(fifty_res.best == fifty_pos.move_from_uci("e2c2"));
-        CHECK(fifty_res.nodes == 11095);
+        CHECK(fifty_res.best == fifty_pos.move_from_uci("c1c6"));
+        CHECK(fifty_res.nodes == 6530);
         CHECK(fifty_res.best != MOVE_NONE && fifty_pos.is_legal(fifty_res.best));
     }
     {
@@ -2969,10 +3363,10 @@ void test_search() {
         // дважды+, и тихий futility-ход на глубине 1 в неё проверяем.
         // На depth 6 ветка гарда недостижима, поэтому глубина 6 ничего не
         // различает; на depth 7 на текущем порядке ходов, SEE, RFP,
-        // razoring, LMP и IIR корректно: score=480, best=g1h1, nodes=2246. После
-        // включения RFP мутант без этого гарда здесь даёт те же значения
-        // (эффект маскируется RFP), точные значения сохранены как регрессия
-        // поиска.
+        // razoring, LMP, IIR и history-эвристиках корректно:
+        // score=480, best=g1h1, nodes=1271. После включения RFP мутант без
+        // этого гарда здесь даёт те же значения (эффект маскируется RFP),
+        // точные значения сохранены как регрессия поиска.
         Position rep_pos;
         CHECK(rep_pos.set("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"));
         for (const char* uci : {"b4b1", "c7c5", "b1g1", "h5h7", "g1c1", "h7h8", "c1g1", "h8h7",
@@ -2989,7 +3383,7 @@ void test_search() {
         CHECK(rep_res.depth == 7);
         CHECK(rep_res.score == 480);
         CHECK(rep_res.best == rep_pos.move_from_uci("g1h1"));
-        CHECK(rep_res.nodes == 2246);
+        CHECK(rep_res.nodes == 1271);
         CHECK(rep_res.best != MOVE_NONE && rep_pos.is_legal(rep_res.best));
     }
 
@@ -3022,10 +3416,10 @@ void test_search() {
     }
 
     // Дискриминирующая регрессия aspiration: на этой позиции поиск с окном
-    // ±25 на глубине >= 5 на текущем порядке ходов, SEE, RFP, razoring, LMP и IIR
-    // даёт staged score=76/nodes=2768; при отключённом aspiration мутант даёт
-    // другие nodes/score. Стартовая позиция из блока выше такого различия не
-    // даёт.
+    // ±25 на глубине >= 5 на текущем порядке ходов, SEE, RFP, razoring, LMP,
+    // IIR и history-эвристиках даёт staged score=76/nodes=2333; при
+    // отключённом aspiration мутант даёт другие nodes/score. Стартовая
+    // позиция из блока выше такого различия не даёт.
     {
         Position asp2_pos;
         CHECK(asp2_pos.set("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"));
@@ -3036,14 +3430,15 @@ void test_search() {
         const SearchResult asp2_res = search(asp2_pos, asp2_limits, asp2_stop, tt_asp2);
         CHECK(asp2_res.depth == 6);
         CHECK(asp2_res.score == 76);
-        CHECK(asp2_res.nodes == 2768);
+        CHECK(asp2_res.nodes == 2333);
     }
 
     // Дискриминирующая регрессия aspiration fail-high: на этой позиции
     // на глубине 8 поиск выходит за search_beta и после re-search с RFP,
-    // razoring, LMP и IIR получает score=143/best=d7e5/nodes=20112. Мутант, оставляющий
-    // только fail-low ветку, даёт score=142/nodes=11905 (best == d7e5
-    // совпадает), то есть ловится по score и nodes.
+    // razoring, LMP, IIR и history-эвристиками получает
+    // score=158/best=d7e5/nodes=17997. Мутант, оставляющий только fail-low
+    // ветку, даёт другие score/nodes (best == d7e5 совпадает), то есть
+    // ловится по score и nodes.
     {
         Position asp_fh_pos;
         CHECK(asp_fh_pos.set("4rrk1/pp1n3p/3q2pQ/2pP4/2P1P3/P7/1P3PP1/3RR1K1 b - - 7 9"));
@@ -3053,8 +3448,8 @@ void test_search() {
         std::atomic<bool> asp_fh_stop{false};
         const SearchResult asp_fh_res = search(asp_fh_pos, asp_fh_limits, asp_fh_stop, tt_asp_fh);
         CHECK(asp_fh_res.depth == 8);
-        CHECK(asp_fh_res.score == 143);
-        CHECK(asp_fh_res.nodes == 20112);
+        CHECK(asp_fh_res.score == 158);
+        CHECK(asp_fh_res.nodes == 17997);
         CHECK(asp_fh_res.best == asp_fh_pos.move_from_uci("d7e5"));
         CHECK(asp_fh_res.best != MOVE_NONE && asp_fh_pos.is_legal(asp_fh_res.best));
     }
@@ -3062,7 +3457,7 @@ void test_search() {
     // SEE-сортировка и SEE-отсечения: на этой позиции Qxd5 — ядовитое взятие
     // (ладья d5 защищена пешкой c6, SEE -400), а gxh5 — хорошее (SEE +100).
     // Хорошие взятия идут выше тихих, плохие — ниже; точные
-    // score=390/best=d1e2/nodes=2262 фиксируют порядок и отсечения.
+    // score=390/best=d1e2/nodes=2247 фиксируют порядок и отсечения.
     {
         Position see_order_pos;
         CHECK(see_order_pos.set("4k3/8/2p5/3r1p1p/6P1/8/8/3QK3 w - - 0 1"));
@@ -3080,15 +3475,16 @@ void test_search() {
         CHECK(see_order_res.depth == 5);
         CHECK(see_order_res.score == 390);
         CHECK(see_order_res.best == see_order_pos.move_from_uci("d1e2"));
-        CHECK(see_order_res.nodes == 2262);
+        CHECK(see_order_res.nodes == 2247);
         CHECK(see_order_res.best != MOVE_NONE && see_order_pos.is_legal(see_order_res.best));
     }
 
     // SEE-отсечение плохих взятий в qsearch: у белых единственное взятие
     // Qxd5 (SEE -800, пешка c6 защищает d5; при взятии ферзь теряется).
-    // На depth 3 с SEE-отсечением, RFP, razoring и LMP корректно
-    // score=807/nodes=656; мутант без SEE-отсечения в qsearch даёт nodes=660
-    // (score/best совпадают), дискриминатор — nodes.
+    // На depth 3 с SEE-отсечением, RFP, razoring, LMP, IIR и
+    // history-эвристиками корректно score=808/nodes=877; мутант без
+    // SEE-отсечения в qsearch меняет nodes (score/best совпадают) —
+    // дискриминатор по nodes.
     {
         Position see_qsearch_pos;
         CHECK(see_qsearch_pos.set("4k3/8/2p5/3p4/8/8/8/3QK3 w - - 0 1"));
@@ -3101,18 +3497,18 @@ void test_search() {
         const SearchResult see_qsearch_res =
             search(see_qsearch_pos, see_qsearch_limits, see_qsearch_stop, tt_see_qsearch);
         CHECK(see_qsearch_res.depth == 3);
-        CHECK(see_qsearch_res.score == 807);
-        CHECK(see_qsearch_res.nodes == 656);
+        CHECK(see_qsearch_res.score == 808);
+        CHECK(see_qsearch_res.nodes == 877);
         CHECK(see_qsearch_res.best != MOVE_NONE && see_qsearch_pos.is_legal(see_qsearch_res.best));
     }
 
     // SEE-отсечения в negamax реально срабатывают внутри дерева: после
     // тихого хода белых чёрные могут взять Rxd4 (пешка d4 защищена c3,
     // SEE = -400), а на малых глубинах встречаются и тихие подбои с SEE
-    // ниже -100*depth. На depth 5 с RFP и LMP корректно
-    // score=-341/best=e1e2/nodes=767; мутант без SEE-отсечений даёт nodes=791
-    // (score/best совпадают). SEE считается до do_move на исходной позиции;
-    // иначе оба отсечения мертвы.
+    // ниже -100*depth. На depth 5 с RFP, LMP, IIR и history-эвристиками
+    // корректно score=-341/best=e1e2/nodes=962; мутант без SEE-отсечений
+    // меняет nodes (score/best совпадают). SEE считается до do_move на
+    // исходной позиции; иначе оба отсечения мертвы.
     {
         Position see_negamax_pos;
         CHECK(see_negamax_pos.set("3rk3/8/8/8/3P4/2P5/8/4K3 w - - 0 1"));
@@ -3125,7 +3521,7 @@ void test_search() {
         CHECK(see_negamax_res.depth == 5);
         CHECK(see_negamax_res.score == -341);
         CHECK(see_negamax_res.best == see_negamax_pos.move_from_uci("e1e2"));
-        CHECK(see_negamax_res.nodes == 767);
+        CHECK(see_negamax_res.nodes == 962);
         CHECK(see_negamax_res.best != MOVE_NONE && see_negamax_pos.is_legal(see_negamax_res.best));
     }
 }
@@ -3133,8 +3529,8 @@ void test_search() {
 void test_search_rfp() {
     // Интеграция RFP: на Kiwipete depth 4 отсечение реально срабатывает
     // внутри negamax (только не-PV узлы вне шаха, depth 1..8, rule50<90):
-    // корректно score=37/best=d5e6/nodes=21693. При отключённом RFP
-    // получается nodes=24789 при тех же score/best — дискриминатор по nodes.
+    // корректно score=37/best=d5e6/nodes=20373. При отключённом RFP
+    // дерево другое (дискриминатор по nodes при тех же score/best).
     {
         Position pos;
         CHECK(pos.set("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"));
@@ -3146,7 +3542,7 @@ void test_search_rfp() {
         CHECK(res.depth == 4);
         CHECK(res.score == 37);
         CHECK(res.best == pos.move_from_uci("d5e6"));
-        CHECK(res.nodes == 21693);
+        CHECK(res.nodes == 20373);
         CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
     }
 
@@ -3190,11 +3586,11 @@ void test_search_rfp() {
 
 void test_search_razoring() {
     // Интеграция razoring: на этой позиции на depth 3 razoring реально
-    // срабатывает и сокращает дерево: с LMP корректно score=1549, best=c6d7,
-    // nodes=258. При отключённом razoring nodes=289 (score/best те же).
-    // Если возвращать qsearch-оценку даже при qsearch > alpha (без гарда
-    // razor_score <= alpha), получается score=1568/nodes=225 — блок ловит
-    // оба мутанта.
+    // срабатывает и сокращает дерево: с LMP и history-эвристиками корректно
+    // score=1549, best=c6d7, nodes=264. При отключённом razoring дерево
+    // другое (score/best те же). Если возвращать qsearch-оценку даже при
+    // qsearch > alpha (без гарда razor_score <= alpha), получается другой
+    // score/nodes — блок ловит оба мутанта.
     {
         Position pos;
         CHECK(pos.set("4k3/3n4/2P5/8/8/8/8/3RK3 w - - 0 1"));
@@ -3206,14 +3602,15 @@ void test_search_razoring() {
         CHECK(res.depth == 3);
         CHECK(res.score == 1549);
         CHECK(res.best == pos.move_from_uci("c6d7"));
-        CHECK(res.nodes == 258);
+        CHECK(res.nodes == 264);
         CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
     }
 
     // Гард PV: razoring не должен применяться на PV-узлах. На depth 5 в
-    // этой позиции с LMP корректно nodes=1131 (score=1591, best=c6d7). Сам
-    // pv_node-гард проверяется unit-тестом razor_applicable и регрессией
-    // aspiration fail-high ниже (снятие гарда меняет там nodes).
+    // этой позиции с LMP и history-эвристиками корректно nodes=1709
+    // (score=1591, best=c6d7). Сам pv_node-гард проверяется unit-тестом
+    // razor_applicable и регрессией aspiration fail-high ниже (снятие гарда
+    // меняет там nodes).
     {
         Position pos;
         CHECK(pos.set("4k3/3n4/2P5/8/8/8/8/3RK3 w - - 0 1"));
@@ -3225,12 +3622,12 @@ void test_search_razoring() {
         CHECK(res.depth == 5);
         CHECK(res.score == 1591);
         CHECK(res.best == pos.move_from_uci("c6d7"));
-        CHECK(res.nodes == 1131);
+        CHECK(res.nodes == 1709);
         CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
     }
 
     // Гард шаха: в шахе razoring запрещён. На depth 5 правильно
-    // score=0/best=b7b1/nodes=2888; мутант без in_check-гарда даёт другое
+    // score=0/best=b7g2/nodes=2654; мутант без in_check-гарда даёт другое
     // число узлов (score/best совпадают) — ловится по nodes.
     {
         Position pos;
@@ -3242,14 +3639,14 @@ void test_search_razoring() {
         const SearchResult res = search(pos, limits, stop, tt);
         CHECK(res.depth == 5);
         CHECK(res.score == 0);
-        CHECK(res.best == pos.move_from_uci("b7b1"));
-        CHECK(res.nodes == 2888);
+        CHECK(res.best == pos.move_from_uci("b7g2"));
+        CHECK(res.nodes == 2654);
         CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
     }
 
     // Гард rule50: при rule50 >= 90 razoring выключен (как RFP/NMP).
-    // На depth 3 с rule50=98 корректно score=0/best=b1c1/nodes=124;
-    // мутант без rule50-гарда даёт nodes=172.
+    // На depth 3 с rule50=98 корректно score=0/best=b1f5/nodes=122;
+    // мутант без rule50-гарда даёт другое число узлов.
     {
         Position pos;
         CHECK(pos.set("7k/8/8/8/8/8/8/KQ6 w - - 98 1"));
@@ -3260,8 +3657,8 @@ void test_search_razoring() {
         const SearchResult res = search(pos, limits, stop, tt);
         CHECK(res.depth == 3);
         CHECK(res.score == 0);
-        CHECK(res.best == pos.move_from_uci("b1c1"));
-        CHECK(res.nodes == 124);
+        CHECK(res.best == pos.move_from_uci("b1f5"));
+        CHECK(res.nodes == 122);
         CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
     }
 
@@ -3304,9 +3701,9 @@ void test_search_razoring() {
 
 void test_search_lmp() {
     // Интеграция LMP: на стартовой позиции depth 4 в не-PV узлах малых
-    // глубин реально срабатывает и сокращает дерево: корректно
-    // score=10/best=g1f3/nodes=362. При отключённом LMP nodes=504
-    // (score/best те же) — дискриминатор по nodes.
+    // глубин реально срабатывает и сокращает дерево: с history-эвристиками
+    // корректно score=10/best=g1f3/nodes=344. При отключённом LMP дерево
+    // больше (score/best те же) — дискриминатор по nodes.
     {
         Position pos;
         CHECK(pos.set(START_FEN));
@@ -3318,13 +3715,13 @@ void test_search_lmp() {
         CHECK(res.depth == 4);
         CHECK(res.score == 10);
         CHECK(res.best == pos.move_from_uci("g1f3"));
-        CHECK(res.nodes == 362);
+        CHECK(res.nodes == 344);
         CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
     }
 
     // Гард PV: на depth 2 (корень PV) нельзя резать корневые тихие ходы.
-    // Корректно score=10/best=g1f3/nodes=131; мутант без pv_node-гарда
-    // даёт score=37/nodes=68 (падает по score и nodes).
+    // Корректно score=10/best=g1f3/nodes=87; мутант без pv_node-гарда даёт
+    // другие score/nodes.
     {
         Position pos;
         CHECK(pos.set(START_FEN));
@@ -3336,14 +3733,14 @@ void test_search_lmp() {
         CHECK(res.depth == 2);
         CHECK(res.score == 10);
         CHECK(res.best == pos.move_from_uci("g1f3"));
-        CHECK(res.nodes == 131);
+        CHECK(res.nodes == 87);
         CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
     }
 
     // Гард шаха узла: чёрный король в шахе после тихого хода белых на
     // depth 2 (не-PV) имеет 6 тихих ответов; в шахе LMP запрещён.
-    // Корректно score=581/best=a8b7/nodes=101; мутант без in_check-гарда
-    // режет ответы после 4-го и даёт nodes=97.
+    // Корректно score=581/best=a8b7/nodes=100; мутант без in_check-гарда
+    // режет ответы после 4-го и меняет nodes.
     {
         Position pos;
         CHECK(pos.set("K7/8/8/4k3/8/8/7P/R7 w - - 0 1"));
@@ -3355,7 +3752,7 @@ void test_search_lmp() {
         CHECK(res.depth == 2);
         CHECK(res.score == 581);
         CHECK(res.best == pos.move_from_uci("a8b7"));
-        CHECK(res.nodes == 101);
+        CHECK(res.nodes == 100);
         CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
     }
 
@@ -3378,7 +3775,7 @@ void test_search_lmp() {
     }
 
     // Гард 50-ходового правила: при rule50=90 LMP выключен.
-    // Корректно score=604/best=a1a8/nodes=295; мутант без rule50-гарда
+    // Корректно score=604/best=a1a8/nodes=293; мутант без rule50-гарда
     // даёт nodes=246 (score/best совпадают).
     {
         Position pos;
@@ -3391,13 +3788,13 @@ void test_search_lmp() {
         CHECK(res.depth == 3);
         CHECK(res.score == 604);
         CHECK(res.best == pos.move_from_uci("a1a8"));
-        CHECK(res.nodes == 295);
+        CHECK(res.nodes == 293);
         CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
     }
 
     // Эвристика LMP не пишется в TT: при lmp_pruned TT-запись узла
-    // пропускается. Корректно nodes=760 на depth 5; мутант, снимающий
-    // пропуск записи, даёт nodes=762 (score/best совпадают).
+    // пропускается. Корректно nodes=611 на depth 5; мутант, снимающий
+    // пропуск записи, меняет nodes (score/best совпадают).
     {
         Position pos;
         CHECK(pos.set(START_FEN));
@@ -3409,7 +3806,7 @@ void test_search_lmp() {
         CHECK(res.depth == 5);
         CHECK(res.score == 23);
         CHECK(res.best == pos.move_from_uci("g1f3"));
-        CHECK(res.nodes == 760);
+        CHECK(res.nodes == 611);
         CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
     }
 
@@ -3417,20 +3814,22 @@ void test_search_lmp() {
     // возвращается согласованная верхняя граница futility_base + 300, а
     // защищённый draw-гардом ход в повторение не теряется.
     // История — обратимый цикл, возвращающий исходный FEN в корень.
-    // При depth 2 первый разрешённый ход b1a3 (раньше по генерации, чем ход
-    // короля h1g2) ведёт в уже встречавшуюся позицию и даёт 0 (alpha корня
-    // = 0). Ход h1g2 попадает в не-PV узел чёрных depth=1: у белых конь и
-    // две пешки, static eval чёрных -375, futility_base + 300 = -75 < 0 и
-    // <= alpha = -1. У чёрных 6 легальных тихих ходов (порог LMP depth=1
-    // равен 4), а e4f5 — шестой легальный ход и возвращает в повторяющуюся
-    // позицию истории (ничья 0). Futility пропускает остальные тихие ходы, но
-    // e4f5 защищён его draw-гардом; LMP на futility-узле выключен, ход
-    // ищется и даёт 0: корректно score=0/best=b1a3/nodes=8.
-    // Мутант без !futility режет e4f5 по LMP (legal=6>4), остальные ходы
-    // узла отсечены futility, узел возвращает отрицательный cutoff
+    // SearchState задаёт history для b1a3=100, чтобы после затухания
+    // (100 -> 50) и положительного бонуса h1g2 на depth 1 (за лучший ход)
+    // корень на depth 2 по-прежнему начинал с b1a3: это изолирует локальный
+    // futility+LMP-guard от эффекта history gravity. Ход h1g2 попадает в
+    // не-PV узел чёрных depth=1: у белых конь и две пешки, static eval
+    // чёрных -375, futility_base + 300 = -75 < 0 и <= alpha = -1; у чёрных
+    // 6 легальных тихих ходов (порог LMP depth=1 равен 4), а e4f5 — шестой
+    // легальный ход и возвращает в повторяющуюся позицию истории (ничья 0).
+    // Futility пропускает остальные тихие ходы, но e4f5 защищён его
+    // draw-гардом; LMP на futility-узле выключен, ход ищется и даёт 0:
+    // корректно score=0/best=b1a3/nodes=8. Мутант без !futility режет e4f5
+    // по LMP (legal=6>4), узел возвращает отрицательный cutoff
     // min(alpha=-1, futility_base+300=-75) = -75 вместо 0; корень видит +75
     // > alpha=0 и делает лишнюю PVS-перепроверку полного окна (score всё ещё
-    // 0, но nodes=16), поэтому регрессия ловится по точному счётчику узлов.
+    // 0 и best=b1a3, но nodes=16), поэтому регрессия ловится по точному
+    // счётчику узлов (проверено мутантом).
     {
         Position pos;
         CHECK(pos.set("8/8/8/8/4k3/8/5P1P/1N5K w - - 0 1"));
@@ -3440,15 +3839,20 @@ void test_search_lmp() {
             pos.make_move(m);
         }
         CHECK(pos.side_to_move() == WHITE);
+        const Move b1a3 = pos.move_from_uci("b1a3");
+        const Move h1g2 = pos.move_from_uci("h1g2");
+        CHECK(b1a3 != MOVE_NONE && h1g2 != MOVE_NONE);
+        SearchState state;
+        state.update_history(WHITE, from_sq(b1a3), to_sq(b1a3), 100);
         TranspositionTable tt(1);
         SearchLimits limits;
         limits.depth = 2;
-        limits.searchmoves = {pos.move_from_uci("b1a3"), pos.move_from_uci("h1g2")};
+        limits.searchmoves = {b1a3, h1g2};
         std::atomic<bool> stop{false};
-        const SearchResult res = search(pos, limits, stop, tt);
+        const SearchResult res = search(pos, limits, stop, tt, {}, {}, &state);
         CHECK(res.depth == 2);
         CHECK(res.score == 0);
-        CHECK(res.best == pos.move_from_uci("b1a3"));
+        CHECK(res.best == b1a3);
         CHECK(res.nodes == 8);
         CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
     }
@@ -3492,9 +3896,9 @@ void test_search_lmp() {
 
 void test_search_iir() {
     // Интеграция IIR: на глубине 6 в не-PV узлах без TT-хода редукция
-    // реально срабатывает и меняет результат поиска: корректно
-    // score=10/best=e2a6/nodes=40584. При отключённом IIR мутант даёт
-    // score=-8/best=d5e6/nodes=44002 — ловится по score/best/nodes.
+    // реально срабатывает и меняет результат поиска: с history-эвристиками
+    // корректно score=10/best=e2a6/nodes=41096. При отключённом IIR
+    // получается другое дерево (дискриминатор по score/best/nodes).
     {
         Position pos;
         CHECK(pos.set("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"));
@@ -3506,13 +3910,13 @@ void test_search_iir() {
         CHECK(res.depth == 6);
         CHECK(res.score == 10);
         CHECK(res.best == pos.move_from_uci("e2a6"));
-        CHECK(res.nodes == 40584);
+        CHECK(res.nodes == 41096);
         CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
     }
 
     // Гард PV: на не-PV узлах редукция разрешена, на PV — нет. На этой
-    // позиции depth 6 корректно score=623/nodes=3061; мутант без pv_node-
-    // гарда даёт score=618/nodes=3095 (и ловится также по score).
+    // позиции depth 6 корректно score=620/best=e3d4/nodes=3519; мутант без
+    // pv_node-гарда меняет score и nodes (дискриминатор по ним).
     {
         Position pos;
         CHECK(pos.set("8/8/4k3/8/8/4K3/8/R7 w - - 0 1"));
@@ -3522,15 +3926,15 @@ void test_search_iir() {
         std::atomic<bool> stop{false};
         const SearchResult res = search(pos, limits, stop, tt);
         CHECK(res.depth == 6);
-        CHECK(res.score == 623);
-        CHECK(res.best == pos.move_from_uci("a1a8"));
-        CHECK(res.nodes == 3061);
+        CHECK(res.score == 620);
+        CHECK(res.best == pos.move_from_uci("e3d4"));
+        CHECK(res.nodes == 3519);
         CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
     }
 
     // Гард шаха: в шахе IIR не применяется. На depth 7 в этой позиции
-    // корректно score=0/best=b7b1/nodes=9202; мутант без in_check-гарда
-    // даёт nodes=8736 (score/best совпадают).
+    // корректно score=0/best=b7g2/nodes=7561; мутант без in_check-гарда
+    // меняет nodes (score/best совпадают).
     {
         Position pos;
         CHECK(pos.set("2B4k/1q6/4Q1K1/8/8/8/8/8 b - - 0 1"));
@@ -3541,14 +3945,14 @@ void test_search_iir() {
         const SearchResult res = search(pos, limits, stop, tt);
         CHECK(res.depth == 7);
         CHECK(res.score == 0);
-        CHECK(res.best == pos.move_from_uci("b7b1"));
-        CHECK(res.nodes == 9202);
+        CHECK(res.best == pos.move_from_uci("b7g2"));
+        CHECK(res.nodes == 7561);
         CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
     }
 
     // Гард 50-ходового правила: при rule50 >= 90 IIR выключен. На depth 5
-    // с rule50=90 корректно score=619/nodes=2198; мутант без rule50-гарда
-    // даёт nodes=2054 (score/best совпадают).
+    // с rule50=90 корректно score=619/nodes=2166; мутант без rule50-гарда
+    // меняет nodes (score/best совпадают).
     {
         Position pos;
         CHECK(pos.set("8/8/4k3/8/8/4K3/8/R7 w - - 90 1"));
@@ -3560,14 +3964,14 @@ void test_search_iir() {
         CHECK(res.depth == 5);
         CHECK(res.score == 619);
         CHECK(res.best == pos.move_from_uci("a1a8"));
-        CHECK(res.nodes == 2198);
+        CHECK(res.nodes == 2166);
         CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
     }
 
     // Наличие TT-хода и порог глубины: на стартовой позиции depth 5
-    // корректно nodes=760. Мутант без has_tt_move-гарда (редуцирует узлы
-    // даже с готовым TT-ходом) даёт nodes=860; мутант с порогом depth >= 3
-    // вместо 4 — nodes=743 (score/best совпадают).
+    // корректно nodes=611. Мутант без has_tt_move-гарда (редуцирует узлы
+    // даже с готовым TT-ходом) и мутант с порогом depth >= 3 вместо 4
+    // меняют nodes (score/best совпадают).
     {
         Position pos;
         CHECK(pos.set(START_FEN));
@@ -3579,8 +3983,229 @@ void test_search_iir() {
         CHECK(res.depth == 5);
         CHECK(res.score == 23);
         CHECK(res.best == pos.move_from_uci("g1f3"));
-        CHECK(res.nodes == 760);
+        CHECK(res.nodes == 611);
         CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
+    }
+}
+
+void test_search_history_persistence() {
+    Position pos;
+    CHECK(pos.set(START_FEN));
+    SearchLimits limits;
+    limits.depth = 4;
+    std::atomic<bool> stop{false};
+
+    // Два независимых свежих прогона детерминированы; за поиск state
+    // наполняется всеми видами эвристик, включая отрицательные fail-low
+    // записи history.
+    {
+        SearchState s1;
+        SearchState s2;
+        TranspositionTable tt1(1);
+        TranspositionTable tt2(1);
+        const SearchResult r1 = search(pos, limits, stop, tt1, {}, {}, &s1);
+        const SearchResult r2 = search(pos, limits, stop, tt2, {}, {}, &s2);
+        CHECK(r1.depth == 4);
+        CHECK(r1.score == 10);
+        CHECK(r1.best == pos.move_from_uci("g1f3"));
+        CHECK(r1.nodes == 344);
+        CHECK(r2.nodes == r1.nodes);
+        CHECK(r2.score == r1.score);
+        CHECK(r2.best == r1.best);
+        CHECK(s1.has_any_history());
+        CHECK(s1.has_any_continuation());
+        CHECK(s1.has_any_countermove());
+        bool any_positive = false;
+        bool any_negative = false;
+        int sample_color = -1;
+        int sample_from = -1;
+        int sample_to = -1;
+        int sample_value = 0;
+        for (int c = 0; c < COLOR_NB; ++c) {
+            for (int from = 0; from < SQUARE_NB; ++from) {
+                for (int to = 0; to < SQUARE_NB; ++to) {
+                    const int value = s1.history(static_cast<Color>(c), from, to);
+                    if (value > 0) {
+                        any_positive = true;
+                    }
+                    if (value < 0) {
+                        any_negative = true;
+                    }
+                    if (value != 0 && sample_color < 0) {
+                        sample_color = c;
+                        sample_from = from;
+                        sample_to = to;
+                        sample_value = value;
+                    }
+                }
+            }
+        }
+        CHECK(any_positive);
+        CHECK(any_negative);
+        CHECK(sample_color >= 0 && sample_value != 0);
+        CHECK(s1.history(static_cast<Color>(sample_color), sample_from, sample_to) == sample_value);
+    }
+
+    // Перенос между поисками: второй поиск с тем же state (после затухания)
+    // и свежим TT меняет дерево по сравнению со свежим state; сброс состояния
+    // возвращает исходное поведение. Затухание применяется ровно один раз в
+    // начале нового поиска: поиск с уже взведённым stop только затухает и
+    // ничего не обновляет.
+    {
+        SearchState shared;
+        TranspositionTable tt_first(1);
+        const SearchResult first = search(pos, limits, stop, tt_first, {}, {}, &shared);
+        CHECK(first.nodes == 344);
+
+        int hist_color = -1;
+        int hist_from = -1;
+        int hist_to = -1;
+        int hist_value = 0;
+        for (int c = 0; c < COLOR_NB && hist_color < 0; ++c) {
+            for (int from = 0; from < SQUARE_NB && hist_color < 0; ++from) {
+                for (int to = 0; to < SQUARE_NB; ++to) {
+                    const int value = shared.history(static_cast<Color>(c), from, to);
+                    if (value != 0) {
+                        hist_color = c;
+                        hist_from = from;
+                        hist_to = to;
+                        hist_value = value;
+                        break;
+                    }
+                }
+            }
+        }
+        int cont_slot = -1;
+        int cont_prev = -1;
+        int cont_cur = -1;
+        int cont_value = 0;
+        for (int slot = 0; slot < 2 && cont_slot < 0; ++slot) {
+            for (int prev = 0; prev < kContKeyCount && cont_slot < 0; ++prev) {
+                for (int cur = 0; cur < kContKeyCount; ++cur) {
+                    const int value = shared.continuation(slot, prev, cur);
+                    if (value != 0) {
+                        cont_slot = slot;
+                        cont_prev = prev;
+                        cont_cur = cur;
+                        cont_value = value;
+                        break;
+                    }
+                }
+            }
+        }
+        CHECK(hist_color >= 0 && cont_slot >= 0);
+        CHECK(hist_value != 0 && cont_value != 0);
+
+        // Копия state с уже взведённым stop: поиск только затухает
+        // (ровно один раз) и ничего не обновляет.
+        SearchState decay_only = shared;
+        SearchState expected = shared;
+        expected.decay();
+        std::atomic<bool> stopped{true};
+        TranspositionTable tt_stopped(1);
+        search(pos, limits, stopped, tt_stopped, {}, {}, &decay_only);
+        CHECK(decay_only.history(static_cast<Color>(hist_color), hist_from, hist_to) ==
+              expected.history(static_cast<Color>(hist_color), hist_from, hist_to));
+        CHECK(decay_only.continuation(cont_slot, cont_prev, cont_cur) ==
+              expected.continuation(cont_slot, cont_prev, cont_cur));
+        CHECK(expected.history(static_cast<Color>(hist_color), hist_from, hist_to) ==
+              history_decay(hist_value));
+        CHECK(expected.continuation(cont_slot, cont_prev, cont_cur) == history_decay(cont_value));
+
+        SearchState fresh;
+        TranspositionTable tt_shared(1);
+        TranspositionTable tt_fresh(1);
+        const SearchResult shared_res = search(pos, limits, stop, tt_shared, {}, {}, &shared);
+        const SearchResult fresh_res = search(pos, limits, stop, tt_fresh, {}, {}, &fresh);
+        CHECK(shared_res.nodes == 316);
+        CHECK(fresh_res.nodes == 344);
+        CHECK(shared_res.nodes != fresh_res.nodes);
+        CHECK(shared_res.score == fresh_res.score);
+        CHECK(shared_res.best == fresh_res.best);
+
+        // Повтор всей последовательности с нуля даёт те же nodes/score/best.
+        SearchState shared2;
+        TranspositionTable tt_a(1);
+        TranspositionTable tt_b(1);
+        const SearchResult first2 = search(pos, limits, stop, tt_a, {}, {}, &shared2);
+        const SearchResult shared_res2 = search(pos, limits, stop, tt_b, {}, {}, &shared2);
+        CHECK(first2.nodes == first.nodes);
+        CHECK(first2.score == first.score);
+        CHECK(first2.best == first.best);
+        CHECK(shared_res2.nodes == shared_res.nodes);
+        CHECK(shared_res2.score == shared_res.score);
+        CHECK(shared_res2.best == shared_res.best);
+    }
+
+    // Затухание killers/countermove/history/continuation ровно один раз на
+    // новый поиск: старый killer2 очищается, killer1 и countermove остаются,
+    // history/continuation делятся на 2 (включая отрицательные значения).
+    {
+        SearchState s;
+        const Move m1 = make_move(make_square(FILE_E, RANK_2), make_square(FILE_E, RANK_4));
+        const Move m2 = make_move(make_square(FILE_D, RANK_2), make_square(FILE_D, RANK_4));
+        const Move reply = make_move(make_square(FILE_G, RANK_1), make_square(FILE_F, RANK_3));
+        const Square e7 = make_square(FILE_E, RANK_7);
+        const Square e5 = make_square(FILE_E, RANK_5);
+        const Square a2 = make_square(FILE_A, RANK_2);
+        const Square a3 = make_square(FILE_A, RANK_3);
+        const Square b2 = make_square(FILE_B, RANK_2);
+        const Square b3 = make_square(FILE_B, RANK_3);
+        const int prev_key = KNIGHT * SQUARE_NB + make_square(FILE_F, RANK_3);
+        const int cur_key = PAWN * SQUARE_NB + make_square(FILE_E, RANK_4);
+        s.record_killer(0, m1);
+        s.record_killer(0, m2);
+        s.set_countermove(BLACK, e7, e5, reply);
+        s.update_history(WHITE, a2, a3, 100);
+        s.update_history(WHITE, b2, b3, -101);
+        s.update_continuation(0, prev_key, cur_key, 100);
+        std::atomic<bool> stopped{true};
+        TranspositionTable tt(1);
+        search(pos, limits, stopped, tt, {}, {}, &s);
+        CHECK(s.killer(0, 0) == m2);
+        CHECK(s.killer(0, 1) == MOVE_NONE);
+        CHECK(s.countermove(BLACK, e7, e5) == reply);
+        CHECK(s.history(WHITE, a2, a3) == 50);
+        CHECK(s.history(WHITE, b2, b3) == -50);
+        CHECK(s.continuation(0, prev_key, cur_key) == 50);
+    }
+
+    // Сброс (ucinewgame/новое состояние): clear() возвращает нулевое
+    // состояние, и поиск после него совпадает со свежим SearchState.
+    {
+        SearchState s;
+        TranspositionTable tt_seed(1);
+        search(pos, limits, stop, tt_seed, {}, {}, &s);
+        CHECK(s.has_any_history());
+        CHECK(s.has_any_continuation());
+        CHECK(s.has_any_countermove());
+        s.clear();
+        CHECK(!s.has_any_history());
+        CHECK(!s.has_any_countermove());
+        CHECK(!s.has_any_continuation());
+
+        SearchState fresh;
+        TranspositionTable tt_cleared(1);
+        TranspositionTable tt_fresh(1);
+        const SearchResult cleared = search(pos, limits, stop, tt_cleared, {}, {}, &s);
+        const SearchResult fresh_res = search(pos, limits, stop, tt_fresh, {}, {}, &fresh);
+        CHECK(cleared.nodes == 344);
+        CHECK(cleared.nodes == fresh_res.nodes);
+        CHECK(cleared.score == fresh_res.score);
+        CHECK(cleared.best == fresh_res.best);
+    }
+
+    // Сигнатура по умолчанию (state == nullptr) создаёт свежее локальное
+    // состояние и не переносит историю между вызовами.
+    {
+        TranspositionTable tt1(1);
+        TranspositionTable tt2(1);
+        const SearchResult r1 = search(pos, limits, stop, tt1);
+        const SearchResult r2 = search(pos, limits, stop, tt2);
+        CHECK(r1.nodes == 344);
+        CHECK(r1.nodes == r2.nodes);
+        CHECK(r1.score == r2.score);
+        CHECK(r1.best == r2.best);
     }
 }
 
@@ -3839,14 +4464,18 @@ int main(int argc, char** argv) {
         test_razor();
         test_lmp();
         test_iir();
+        test_history_gravity();
+        test_search_state();
         test_see();
         test_movepicker();
+        test_movepicker_heuristics();
         test_known_draw_pv();
         test_search();
         test_search_rfp();
         test_search_razoring();
         test_search_lmp();
         test_search_iir();
+        test_search_history_persistence();
         run_perft_cases(kQuickPerft, sizeof(kQuickPerft) / sizeof(kQuickPerft[0]));
         run_perft_cases(kFullPerft, sizeof(kFullPerft) / sizeof(kFullPerft[0]));
     } else if (quick_only) {
@@ -3864,14 +4493,18 @@ int main(int argc, char** argv) {
         test_razor();
         test_lmp();
         test_iir();
+        test_history_gravity();
+        test_search_state();
         test_see();
         test_movepicker();
+        test_movepicker_heuristics();
         test_known_draw_pv();
         test_search();
         test_search_rfp();
         test_search_razoring();
         test_search_lmp();
         test_search_iir();
+        test_search_history_persistence();
         run_perft_cases(kQuickPerft, sizeof(kQuickPerft) / sizeof(kQuickPerft[0]));
     }
 

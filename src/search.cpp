@@ -7,9 +7,11 @@
 #include "tt.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <unordered_map>
 #include <utility>
 
@@ -19,7 +21,10 @@ namespace {
 
 constexpr int INF = 32000;
 constexpr int MATE = 31000;
-constexpr int MAX_PLY = 128;
+constexpr int MAX_PLY = kMaxSearchPly;
+// Максимум легальных ходов в шахматной позиции — 218, поэтому 256 с запасом
+// покрывает все испробованные тихие ходы узла (нужно для history-обновлений).
+constexpr int kMaxTriedQuiets = 256;
 
 // ln(n) * 65536, округлённо, для n = 0..256 (0 при n <= 1). Целочисленная
 // таблица вместо логарифма из libm в LMR: результат не зависит от libm
@@ -65,13 +70,38 @@ Key mix_key(Key x) {
     return x ^ (x >> 31);
 }
 
+// Ключ continuation history для уже сделанного хода: фигура на клетке
+// назначения (для обычных/рокировки/взятий это перемещённая фигура) и to.
+int continuation_key_after(const Position& pos, Move m) {
+    if (m == MOVE_NONE) {
+        return -1;
+    }
+    const Square to = to_sq(m);
+    const Piece pc = pos.piece_on(to);
+    if (pc == NO_PIECE) {
+        return -1;
+    }
+    return int(type_of(pc)) * SQUARE_NB + to;
+}
+
+// Ключ continuation history для хода-кандидата до do_move.
+int continuation_key_of_move(const Position& pos, Move m) {
+    const Piece pc = pos.piece_on(from_sq(m));
+    if (pc == NO_PIECE) {
+        return -1;
+    }
+    return int(type_of(pc)) * SQUARE_NB + to_sq(m);
+}
+
 class Searcher {
   public:
     Searcher(Position pos, const SearchLimits& limits, const std::atomic<bool>& stop,
              TranspositionTable& tt, const SearchInfoCallback& on_info,
-             const SearchElapsedCallback& elapsed_ms_fn = {})
+             const SearchElapsedCallback& elapsed_ms_fn, SearchState& search_state)
         : pos_(std::move(pos)), limits_(limits), external_stop_(stop), tt_(tt), on_info_(on_info),
-          elapsed_fn_(elapsed_ms_fn), picker_workspaces_(static_cast<std::size_t>(MAX_PLY)) {
+          elapsed_fn_(elapsed_ms_fn), state_(search_state),
+          tried_quiets_(static_cast<std::size_t>(MAX_PLY)),
+          picker_workspaces_(static_cast<std::size_t>(MAX_PLY)) {
         constexpr long long kMaxTimeoutMs = 24LL * 60 * 60 * 1000; // сатурация 24 ч
         const auto clamp_ms = [&](long long value) {
             return value < 0 ? value : std::min(value, kMaxTimeoutMs);
@@ -115,6 +145,14 @@ class Searcher {
     }
 
     SearchResult run() {
+        // Затухание переносимого состояния — ровно один раз на новый поиск,
+        // до первой итерации. Внутри поиска (между итерациями ID) свежие
+        // обновления не затухают. path_key_[0] — ключ предыдущего хода партии
+        // (для countermove/continuation на корне); меняется только вместе с
+        // позицией, копия pos_ в Searcher уже содержит историю ходов.
+        std::fill(std::begin(path_key_), std::end(path_key_), -1);
+        path_key_[0] = continuation_key_after(pos_, pos_.last_move());
+        state_.decay();
         start_ = Clock::now();
         // Явный depth действует и в комбинации с infinite; без него infinite
         // по-прежнему означает полный поиск до внешнего stop.
@@ -562,8 +600,8 @@ class Searcher {
         // генерируются. В шахе нужны все ответы, поэтому полный набор стадий.
         MovePicker picker(picker_workspaces_[static_cast<std::size_t>(ply)], pos_,
                           in_check ? MovePicker::Mode::All : MovePicker::Mode::CapturesOnly,
-                          MOVE_NONE, killers_[0][ply], killers_[1][ply],
-                          history_[int(pos_.side_to_move())]);
+                          MOVE_NONE, state_.killer(ply, 0), state_.killer(ply, 1),
+                          state_.history_slice(pos_.side_to_move()));
 
         int legal = 0;
         for (Move m = picker.next(); m != MOVE_NONE; m = picker.next()) {
@@ -776,6 +814,9 @@ class Searcher {
             bool null_rep = false;
             int null_score = -INF;
             if (opponent_has_move) {
+                // Null — не реальный ход: continuation-цепочка через него
+                // прерывается (prev_key ребёнка = -1).
+                path_key_[ply + 1] = -1;
                 null_score = -negamax(depth - 1 - kNullReduction, -beta, -beta + 1, ply + 1,
                                       null_rep, false);
             }
@@ -803,17 +844,29 @@ class Searcher {
         bool lmp_pruned = false;
 
         // Ходы выдаются по стадиям: TT -> хорошие тактические -> killers ->
-        // тихие по history -> плохие взятия; внутри стадий при равных
-        // оценках сохраняется индекс генерации (детерминизм node-counts).
-        MovePicker picker(picker_workspaces_[static_cast<std::size_t>(ply)], pos_,
-                          MovePicker::Mode::All, tt_move, killers_[0][ply], killers_[1][ply],
-                          history_[int(pos_.side_to_move())]);
+        // countermove -> тихие по history/continuation history -> плохие
+        // взятия; внутри стадий при равных оценках сохраняется индекс
+        // генерации (детерминизм node-counts).
+        const Color us = pos_.side_to_move();
+        const Move prev_move = pos_.last_move();
+        const int prev1_key = path_key_[ply];
+        const int prev2_key = ply > 0 ? path_key_[ply - 1] : -1;
+        Move countermove = MOVE_NONE;
+        if (prev_move != MOVE_NONE) {
+            countermove = state_.countermove(~us, from_sq(prev_move), to_sq(prev_move));
+        }
+        MovePicker picker(
+            picker_workspaces_[static_cast<std::size_t>(ply)], pos_, MovePicker::Mode::All, tt_move,
+            state_.killer(ply, 0), state_.killer(ply, 1), state_.history_slice(us), countermove,
+            state_.continuation_slice(0, prev1_key), state_.continuation_slice(1, prev2_key));
         const int original_alpha = alpha;
         int legal = 0;
         int best = -INF;
         Move best_move = MOVE_NONE;
         bool first_legal = true;
         pv_length_[ply] = ply;
+        auto& tried_quiets = tried_quiets_[static_cast<std::size_t>(ply)];
+        int tried_quiet_count = 0;
 
         for (Move m = picker.next(); m != MOVE_NONE; m = picker.next()) {
             // searchmoves ограничивает только корень, до do_move.
@@ -821,6 +874,7 @@ class Searcher {
                 continue;
             }
             const bool quiet = !is_capture_or_promotion(pos_, m);
+            const int move_cont_key = quiet ? continuation_key_of_move(pos_, m) : -1;
             // Настоящее взятие (обычное или e.p.), в отличие от тихого
             // превращения; для SEE-отсечений считаем только его.
             const bool is_capture =
@@ -889,6 +943,15 @@ class Searcher {
                 continue;
             }
 
+            // Тихие ходы, реально дошедшие до поиска, получат history-бонус
+            // после цикла: положительный лучшему/cutoff-ходу, отрицательный
+            // остальным (fail-low). Заранее запоминаем ключ continuation.
+            if (quiet && move_cont_key >= 0 && tried_quiet_count < kMaxTriedQuiets) {
+                tried_quiets[static_cast<std::size_t>(tried_quiet_count)] = {m, move_cont_key};
+                ++tried_quiet_count;
+            }
+            path_key_[ply + 1] = move_cont_key;
+
             int new_depth = depth - 1;
             int reduction = 0;
             if (quiet && depth >= 3 && legal > 1 && !in_check && !gives_check) {
@@ -951,19 +1014,41 @@ class Searcher {
             }
             if (alpha >= beta) {
                 if (quiet) {
-                    if (killers_[0][ply] != m) {
-                        killers_[1][ply] = killers_[0][ply];
-                        killers_[0][ply] = m;
+                    state_.record_killer(ply, m);
+                    // Countermove: m — хороший ответ на предыдущий ход
+                    // соперника (prev_move), ключ по цвету предыдущего хода и
+                    // его from/to. На корне без предыдущего хода не пишем.
+                    if (prev_move != MOVE_NONE) {
+                        state_.set_countermove(~us, from_sq(prev_move), to_sq(prev_move), m);
                     }
-                    int& hist = history_[int(pos_.side_to_move())][from_sq(m)][to_sq(m)];
-                    // depth >= 1 в этом месте, но при неограниченной глубине
-                    // depth*depth переполняет int: считаем в 64 битах и
-                    // насыщаем на том же потолке 500'000.
-                    const long long next =
-                        static_cast<long long>(hist) + static_cast<long long>(depth) * depth;
-                    hist = static_cast<int>(std::min<long long>(next, 500'000));
                 }
                 break;
+            }
+        }
+
+        // History gravity: положительный бонус лучшему тихому ходу узла
+        // (включая cutoff-ход), отрицательный — остальным испробованным тихим
+        // ходам (fail-low). Main history и continuation history (1-2
+        // предыдущих хода) обновляются по одной формуле; взятия/превращения
+        // не затрагиваются. depth >= 1 здесь; бонус depth*depth в 64 битах и
+        // зажат потолком kHistoryMax.
+        if (tried_quiet_count > 0) {
+            const long long raw_bonus =
+                static_cast<long long>(depth) * static_cast<long long>(depth);
+            const int bonus = static_cast<int>(
+                std::min<long long>(std::max<long long>(raw_bonus, 0LL), kHistoryMax));
+            if (bonus > 0) {
+                for (int i = 0; i < tried_quiet_count; ++i) {
+                    const QuietTry& qt = tried_quiets[static_cast<std::size_t>(i)];
+                    const int update = qt.move == best_move ? bonus : -bonus;
+                    state_.update_history(us, from_sq(qt.move), to_sq(qt.move), update);
+                    if (prev1_key >= 0) {
+                        state_.update_continuation(0, prev1_key, qt.key, update);
+                    }
+                    if (prev2_key >= 0) {
+                        state_.update_continuation(1, prev2_key, qt.key, update);
+                    }
+                }
             }
         }
 
@@ -1039,8 +1124,13 @@ class Searcher {
     Key rep_context_ = 0;
     std::vector<Key> rep_context_stack_;
     std::unordered_map<Key, int> repetition_counts_;
-    Move killers_[2][MAX_PLY]{};
-    int history_[COLOR_NB][SQUARE_NB][SQUARE_NB]{};
+    SearchState& state_;
+    struct QuietTry {
+        Move move = MOVE_NONE;
+        int key = -1;
+    };
+    std::vector<std::array<QuietTry, kMaxTriedQuiets>> tried_quiets_;
+    int path_key_[MAX_PLY]{};
     Move pv_table_[MAX_PLY][MAX_PLY]{};
     int pv_length_[MAX_PLY]{};
     std::vector<MovePickerWorkspace> picker_workspaces_;
@@ -1050,9 +1140,184 @@ class Searcher {
 
 SearchResult search(Position pos, const SearchLimits& limits, const std::atomic<bool>& stop,
                     TranspositionTable& tt, const SearchInfoCallback& on_info,
-                    const SearchElapsedCallback& elapsed_ms_fn) {
-    Searcher searcher(std::move(pos), limits, stop, tt, on_info, elapsed_ms_fn);
+                    const SearchElapsedCallback& elapsed_ms_fn, SearchState* state) {
+    SearchState local_state;
+    SearchState& heuristics = state != nullptr ? *state : local_state;
+    Searcher searcher(std::move(pos), limits, stop, tt, on_info, elapsed_ms_fn, heuristics);
     return searcher.run();
+}
+
+int history_gravity_update(int entry, int bonus) noexcept {
+    // 64-битная арифметика и явные клампы: INT_MIN/INT_MAX на входе не дают
+    // UB при взятии модуля и не переполняют произведение.
+    const long long v = std::clamp<long long>(entry, -kHistoryMax, kHistoryMax);
+    const long long b = std::clamp<long long>(bonus, -kHistoryMax, kHistoryMax);
+    const long long mag = b < 0 ? -b : b;
+    const long long next = v + b - (v * mag) / kHistoryMax;
+    return static_cast<int>(std::clamp<long long>(next, -kHistoryMax, kHistoryMax));
+}
+
+int history_decay(int value) noexcept {
+    return value / 2;
+}
+
+SearchState::SearchState()
+    : continuation_(static_cast<std::size_t>(2 * kContKeyCount * kContKeyCount), 0) {
+    for (auto& slot : killers_) {
+        slot = {MOVE_NONE, MOVE_NONE};
+    }
+}
+
+void SearchState::clear() noexcept {
+    static_assert(MOVE_NONE == 0, "memset countermove_ рассчитан на MOVE_NONE == 0");
+    std::memset(history_, 0, sizeof(history_));
+    std::memset(countermove_, 0, sizeof(countermove_));
+    for (auto& slot : killers_) {
+        slot = {MOVE_NONE, MOVE_NONE};
+    }
+    std::fill(continuation_.begin(), continuation_.end(), 0);
+}
+
+void SearchState::decay() noexcept {
+    for (int c = 0; c < COLOR_NB; ++c) {
+        for (int from = 0; from < SQUARE_NB; ++from) {
+            for (int to = 0; to < SQUARE_NB; ++to) {
+                history_[c][from][to] = history_decay(history_[c][from][to]);
+            }
+        }
+    }
+    for (int& value : continuation_) {
+        value = history_decay(value);
+    }
+    // Killers затухают ослаблением: остаётся только свежий первый слот,
+    // второй (более старый) очищается. MovePicker всё равно проверяет
+    // псевдолегальность перед выдачей.
+    for (auto& slot : killers_) {
+        slot[1] = MOVE_NONE;
+    }
+}
+
+Move SearchState::killer(int ply, int slot) const noexcept {
+    if (ply < 0 || ply >= kMaxSearchPly || slot < 0 || slot > 1) {
+        return MOVE_NONE;
+    }
+    return killers_[static_cast<std::size_t>(ply)][static_cast<std::size_t>(slot)];
+}
+
+void SearchState::record_killer(int ply, Move m) noexcept {
+    if (ply < 0 || ply >= kMaxSearchPly || m == MOVE_NONE) {
+        return;
+    }
+    auto& slot = killers_[static_cast<std::size_t>(ply)];
+    if (slot[0] != m) {
+        slot[1] = slot[0];
+        slot[0] = m;
+    }
+}
+
+int SearchState::history(Color c, Square from, Square to) const noexcept {
+    if (int(c) < 0 || int(c) >= COLOR_NB || !is_ok(from) || !is_ok(to)) {
+        return 0;
+    }
+    return history_[int(c)][from][to];
+}
+
+void SearchState::update_history(Color c, Square from, Square to, int bonus) noexcept {
+    if (int(c) < 0 || int(c) >= COLOR_NB || !is_ok(from) || !is_ok(to)) {
+        return;
+    }
+    int& entry = history_[int(c)][from][to];
+    entry = history_gravity_update(entry, bonus);
+}
+
+const int (*SearchState::history_slice(Color c) const noexcept)[SQUARE_NB] {
+    if (int(c) < 0 || int(c) >= COLOR_NB) {
+        return nullptr;
+    }
+    return history_[int(c)];
+}
+
+Move SearchState::countermove(Color prev_mover, Square from, Square to) const noexcept {
+    if (int(prev_mover) < 0 || int(prev_mover) >= COLOR_NB || !is_ok(from) || !is_ok(to)) {
+        return MOVE_NONE;
+    }
+    return countermove_[int(prev_mover)][from][to];
+}
+
+void SearchState::set_countermove(Color prev_mover, Square from, Square to, Move reply) noexcept {
+    if (int(prev_mover) < 0 || int(prev_mover) >= COLOR_NB || !is_ok(from) || !is_ok(to)) {
+        return;
+    }
+    countermove_[int(prev_mover)][from][to] = reply;
+}
+
+int SearchState::continuation(int slot, int prev_key, int cur_key) const noexcept {
+    if (slot < 0 || slot > 1 || prev_key < 0 || prev_key >= kContKeyCount || cur_key < 0 ||
+        cur_key >= kContKeyCount) {
+        return 0;
+    }
+    const std::size_t base =
+        (static_cast<std::size_t>(slot) * kContKeyCount + static_cast<std::size_t>(prev_key)) *
+        kContKeyCount;
+    return continuation_[base + static_cast<std::size_t>(cur_key)];
+}
+
+void SearchState::update_continuation(int slot, int prev_key, int cur_key, int bonus) noexcept {
+    if (slot < 0 || slot > 1 || prev_key < 0 || prev_key >= kContKeyCount || cur_key < 0 ||
+        cur_key >= kContKeyCount) {
+        return;
+    }
+    const std::size_t index =
+        (static_cast<std::size_t>(slot) * kContKeyCount + static_cast<std::size_t>(prev_key)) *
+            kContKeyCount +
+        static_cast<std::size_t>(cur_key);
+    int& entry = continuation_[index];
+    entry = history_gravity_update(entry, bonus);
+}
+
+const int* SearchState::continuation_slice(int slot, int prev_key) const noexcept {
+    if (slot < 0 || slot > 1 || prev_key < 0 || prev_key >= kContKeyCount) {
+        return nullptr;
+    }
+    const std::size_t base =
+        (static_cast<std::size_t>(slot) * kContKeyCount + static_cast<std::size_t>(prev_key)) *
+        kContKeyCount;
+    return continuation_.data() + base;
+}
+
+bool SearchState::has_any_history() const noexcept {
+    for (int c = 0; c < COLOR_NB; ++c) {
+        for (int from = 0; from < SQUARE_NB; ++from) {
+            for (int to = 0; to < SQUARE_NB; ++to) {
+                if (history_[c][from][to] != 0) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool SearchState::has_any_countermove() const noexcept {
+    for (int c = 0; c < COLOR_NB; ++c) {
+        for (int from = 0; from < SQUARE_NB; ++from) {
+            for (int to = 0; to < SQUARE_NB; ++to) {
+                if (countermove_[c][from][to] != MOVE_NONE) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool SearchState::has_any_continuation() const noexcept {
+    for (const int value : continuation_) {
+        if (value != 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool should_stop_for_soft_budget(long long elapsed_ms, long long soft_ms,

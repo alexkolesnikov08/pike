@@ -88,9 +88,10 @@ int tactical_score(const Position& pos, Move m) {
 } // namespace
 
 MovePicker::MovePicker(MovePickerWorkspace& workspace, const Position& pos, Mode mode, Move tt_move,
-                       Move killer1, Move killer2, const int (*history)[SQUARE_NB])
+                       Move killer1, Move killer2, const int (*history)[SQUARE_NB],
+                       Move countermove, const int* cont1, const int* cont2)
     : ws_(workspace), pos_(pos), mode_(mode), tt_move_(tt_move), killers_{killer1, killer2},
-      history_(history) {}
+      countermove_(countermove), history_(history), cont1_(cont1), cont2_(cont2) {}
 
 bool MovePicker::is_valid_killer(Move k) const {
     if (k == MOVE_NONE || k == tt_move_) {
@@ -100,6 +101,16 @@ bool MovePicker::is_valid_killer(Move k) const {
         return false;
     }
     return !is_capture_or_promotion(pos_, k);
+}
+
+bool MovePicker::is_valid_countermove(Move m) const {
+    if (m == MOVE_NONE || m == tt_move_ || m == killers_[0] || m == killers_[1]) {
+        return false;
+    }
+    if (!is_generated_pseudo_legal(pos_, m)) {
+        return false;
+    }
+    return !is_capture_or_promotion(pos_, m);
 }
 
 void MovePicker::ensure_tactical() {
@@ -142,7 +153,19 @@ void MovePicker::ensure_quiet() {
     const int count = ws_.quiet_.size;
     for (int i = 0; i < count; ++i) {
         const Move m = ws_.quiet_.moves[i];
-        const int score = history_ != nullptr ? history_[from_sq(m)][to_sq(m)] : 0;
+        int score = history_ != nullptr ? history_[from_sq(m)][to_sq(m)] : 0;
+        if (cont1_ != nullptr || cont2_ != nullptr) {
+            const Piece pc = pos_.piece_on(from_sq(m));
+            if (pc != NO_PIECE) {
+                const int idx = int(type_of(pc)) * SQUARE_NB + to_sq(m);
+                if (cont1_ != nullptr) {
+                    score += cont1_[idx];
+                }
+                if (cont2_ != nullptr) {
+                    score += cont2_[idx];
+                }
+            }
+        }
         ws_.scored_[static_cast<std::size_t>(i)] = {score, static_cast<std::uint16_t>(m),
                                                     static_cast<std::uint16_t>(i)};
     }
@@ -186,16 +209,22 @@ Move MovePicker::next() {
             }
             break;
         case Stage::Killer2:
-            stage_ = Stage::Quiets;
+            stage_ = Stage::Countermove;
             if (killers_[1] != killers_[0] && is_valid_killer(killers_[1])) {
                 return killers_[1];
+            }
+            break;
+        case Stage::Countermove:
+            stage_ = Stage::Quiets;
+            if (is_valid_countermove(countermove_)) {
+                return countermove_;
             }
             break;
         case Stage::Quiets:
             ensure_quiet();
             while (quiet_pos_ < ws_.quiet_.size) {
                 const Move m = ws_.quiet_.moves[quiet_pos_++];
-                if (m == tt_move_ || m == killers_[0] || m == killers_[1]) {
+                if (m == tt_move_ || m == killers_[0] || m == killers_[1] || m == countermove_) {
                     continue;
                 }
                 return m;
