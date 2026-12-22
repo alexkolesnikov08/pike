@@ -724,7 +724,7 @@ void test_tt_clusters_eval_aging() {
             }
             Position child = pos;
             child.make_move(m);
-            tt_noeval.store(child.key(), 0xDEADBEEFULL, 0, 123, TT_EXACT, MOVE_NONE,
+            tt_noeval.store(child.key(), std::uint64_t{0xDEADBEEF}, 0, 123, TT_EXACT, MOVE_NONE,
                             child.rule50() + 7);
         }
         const SearchResult noeval = search(pos, limits, stop, tt_noeval);
@@ -740,7 +740,7 @@ void test_tt_clusters_eval_aging() {
             }
             Position child = pos;
             child.make_move(m);
-            tt_eval.store(child.key(), 0xDEADBEEFULL, 0, 123, TT_EXACT, MOVE_NONE,
+            tt_eval.store(child.key(), std::uint64_t{0xDEADBEEF}, 0, 123, TT_EXACT, MOVE_NONE,
                           child.rule50() + 7, 10000);
         }
         const SearchResult reused = search(pos, limits, stop, tt_eval);

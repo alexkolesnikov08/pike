@@ -16,10 +16,10 @@ struct PRNG {
     std::uint64_t state;
 
     std::uint64_t next() {
-        state += 0x9E3779B97F4A7C15ULL;
+        state += std::uint64_t{0x9E3779B97F4A7C15};
         std::uint64_t z = state;
-        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        z = (z ^ (z >> 30)) * std::uint64_t{0xBF58476D1CE4E5B9};
+        z = (z ^ (z >> 27)) * std::uint64_t{0x94D049BB133111EB};
         return z ^ (z >> 31);
     }
 
@@ -30,7 +30,7 @@ struct PRNG {
 };
 
 void init_once() {
-    PRNG rng(0x50494B45ULL); // "PIKE"
+    PRNG rng(std::uint64_t{0x50494B45}); // "PIKE"
     for (auto& piece : psq) {
         for (Key& k : piece) {
             k = rng.nonzero();

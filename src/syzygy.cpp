@@ -28,12 +28,12 @@ constexpr int kSupportedPieces = 4;
 
 // Весь файл читается в память. Ограничение защищает от исчерпания памяти и
 // от арифметики по смещениям на гигантских/злонамеренных файлах.
-constexpr std::uint64_t kMaxTableFileBytes = 1ULL << 30; // 1 ГиБ
+constexpr std::uint64_t kMaxTableFileBytes = std::uint64_t{1} << 30; // 1 ГиБ
 
 // Жёсткие пределы для декодирования данных из файла: любой цикл по данным
 // таблицы завершается отказом, а не зависанием.
-constexpr std::uint64_t kMaxBlockWalkSteps = 1ULL << 16;
-constexpr std::uint64_t kMaxDecodeSteps = 1ULL << 16;
+constexpr std::uint64_t kMaxBlockWalkSteps = std::uint64_t{1} << 16;
+constexpr std::uint64_t kMaxDecodeSteps = std::uint64_t{1} << 16;
 constexpr int kMaxProbeDepth = 128;
 
 // Геометрия канонических индексов Syzygy (константы формата).
@@ -95,6 +95,20 @@ int square_rank_minus_file(int sq) {
 
 int transpose_square(int sq) {
     return ((sq >> 3) | (sq << 3)) & 63;
+}
+
+// Сортировка среза из 2–4 клеток без std::sort: GCC 13 на -O3 ложно ругается
+// -Warray-bounds на std::sort по маленькому std::array с runtime-границами.
+void sort_square_slice(std::array<std::uint8_t, kSupportedPieces>& squares, int begin, int end) {
+    for (int i = begin; i < end; ++i) {
+        for (int j = i + 1; j < end; ++j) {
+            const std::size_t left = static_cast<std::size_t>(i);
+            const std::size_t right = static_cast<std::size_t>(j);
+            if (squares[right] < squares[left]) {
+                std::swap(squares[left], squares[right]);
+            }
+        }
+    }
 }
 
 struct FormatData {
@@ -458,7 +472,7 @@ bool build_pawnless_layout(const std::vector<std::uint8_t>& codes, int order, Pi
     while (cursor < n || step == order) {
         if (step == order) {
             out.weights[0] = factor;
-            constexpr std::uint64_t kPivotFactor = 31332ULL;
+            constexpr std::uint64_t kPivotFactor = std::uint64_t{31332};
             if (factor > std::numeric_limits<std::uint64_t>::max() / kPivotFactor) {
                 return false;
             }
@@ -641,10 +655,10 @@ bool parse_stream_layout(const ByteView& view, std::size_t start, std::uint64_t 
     }
     const std::uint64_t blocks =
         static_cast<std::uint64_t>(real_blocks) + static_cast<std::uint64_t>(extra_blocks);
-    if (blocks > 0xffffffffULL) {
+    if (blocks > std::uint64_t{0xffffffff}) {
         return false;
     }
-    const std::uint64_t size_bytes = 2ULL * blocks;
+    const std::uint64_t size_bytes = std::uint64_t{2} * blocks;
     if (size_bytes > static_cast<std::uint64_t>(view.size())) {
         return false;
     }
@@ -659,7 +673,7 @@ bool parse_stream_layout(const ByteView& view, std::size_t start, std::uint64_t 
     }
     const std::size_t pattern_pos = count_pos + 2;
     const std::uint64_t pattern_bytes =
-        3ULL * static_cast<std::uint64_t>(symbol_count) + (symbol_count & 1U);
+        std::uint64_t{3} * static_cast<std::uint64_t>(symbol_count) + (symbol_count & 1U);
     if (pattern_pos > view.size() || pattern_bytes > view.size() - pattern_pos) {
         return false;
     }
@@ -750,8 +764,9 @@ bool parse_stream_layout(const ByteView& view, std::size_t start, std::uint64_t 
             }
             const std::uint64_t span =
                 static_cast<std::uint64_t>(out.spans[static_cast<std::size_t>(top.left)]) +
-                static_cast<std::uint64_t>(out.spans[static_cast<std::size_t>(top.right)]) + 1ULL;
-            if (span > 0xffffffffULL) {
+                static_cast<std::uint64_t>(out.spans[static_cast<std::size_t>(top.right)]) +
+                std::uint64_t{1};
+            if (span > std::uint64_t{0xffffffff}) {
                 return false;
             }
             out.spans[static_cast<std::size_t>(top.symbol)] = static_cast<std::uint32_t>(span);
@@ -790,24 +805,24 @@ bool parse_stream_layout(const ByteView& view, std::size_t start, std::uint64_t 
     }
 
     if (index_width == 0) {
-        if (cells > static_cast<std::uint64_t>(view.size()) / 6ULL) {
+        if (cells > static_cast<std::uint64_t>(view.size()) / std::uint64_t{6}) {
             return false;
         }
         out.index_slots = cells;
-        out.index_bytes = 6ULL * cells;
+        out.index_bytes = std::uint64_t{6} * cells;
     } else {
-        const std::uint64_t unit = 1ULL << static_cast<unsigned>(index_width);
-        const std::uint64_t mask = unit - 1ULL;
+        const std::uint64_t unit = std::uint64_t{1} << static_cast<unsigned>(index_width);
+        const std::uint64_t mask = unit - std::uint64_t{1};
         if (cells > std::numeric_limits<std::uint64_t>::max() - mask) {
             return false;
         }
         out.index_slots = (cells + mask) >> static_cast<unsigned>(index_width);
-        if (out.index_slots > static_cast<std::uint64_t>(view.size()) / 6ULL) {
+        if (out.index_slots > static_cast<std::uint64_t>(view.size()) / std::uint64_t{6}) {
             return false;
         }
-        out.index_bytes = 6ULL * out.index_slots;
+        out.index_bytes = std::uint64_t{6} * out.index_slots;
     }
-    const std::uint64_t block_unit = 1ULL << static_cast<unsigned>(block_width);
+    const std::uint64_t block_unit = std::uint64_t{1} << static_cast<unsigned>(block_width);
     if (out.real_blocks != 0) {
         if (block_unit > static_cast<std::uint64_t>(view.size()) / out.real_blocks) {
             return false;
@@ -886,7 +901,7 @@ class PrefixBitReader {
             const int shift_in_pending = pending_count_ - take;
             const std::uint64_t top =
                 (static_cast<std::uint64_t>(pending_) >> static_cast<unsigned>(shift_in_pending)) &
-                ((1ULL << static_cast<unsigned>(take)) - 1ULL);
+                ((std::uint64_t{1} << static_cast<unsigned>(take)) - std::uint64_t{1});
             const int shift_in_buffer = 64 - available_ - take;
             buffer_ |= top << static_cast<unsigned>(shift_in_buffer);
             available_ += take;
@@ -926,7 +941,8 @@ bool decode_stream_value(const ByteView& view, const StreamLayout& layout, std::
     if (main_index >= layout.index_slots) {
         return false;
     }
-    const std::uint64_t low_mask = (1ULL << static_cast<unsigned>(layout.index_width)) - 1ULL;
+    const std::uint64_t low_mask =
+        (std::uint64_t{1} << static_cast<unsigned>(layout.index_width)) - std::uint64_t{1};
     std::int64_t lit_index =
         static_cast<std::int64_t>(index & low_mask) -
         (static_cast<std::int64_t>(1) << static_cast<unsigned>(layout.index_width - 1));
@@ -981,7 +997,7 @@ bool decode_stream_value(const ByteView& view, const StreamLayout& layout, std::
     if (block >= layout.real_blocks) {
         return false;
     }
-    const std::uint64_t block_unit = 1ULL << static_cast<unsigned>(layout.block_width);
+    const std::uint64_t block_unit = std::uint64_t{1} << static_cast<unsigned>(layout.block_width);
     const std::uint64_t block_offset = static_cast<std::uint64_t>(block) * block_unit;
     if (layout.data_offset > view.size() ||
         block_offset > static_cast<std::uint64_t>(view.size() - layout.data_offset)) {
@@ -1033,10 +1049,10 @@ bool decode_stream_value(const ByteView& view, const StreamLayout& layout, std::
         }
         symbol = symbol64;
         const std::uint64_t span = layout.spans[static_cast<std::size_t>(symbol)];
-        if (static_cast<std::uint64_t>(lit_index) < span + 1ULL) {
+        if (static_cast<std::uint64_t>(lit_index) < span + std::uint64_t{1}) {
             break;
         }
-        lit_index -= static_cast<std::int64_t>(span + 1ULL);
+        lit_index -= static_cast<std::int64_t>(span + std::uint64_t{1});
         reader.consume(chosen_bits);
     }
     std::uint64_t pattern_steps = 0;
@@ -1058,10 +1074,10 @@ bool decode_stream_value(const ByteView& view, const StreamLayout& layout, std::
             return false;
         }
         const std::uint64_t left_span = layout.spans[static_cast<std::size_t>(s1)];
-        if (static_cast<std::uint64_t>(lit_index) < left_span + 1ULL) {
+        if (static_cast<std::uint64_t>(lit_index) < left_span + std::uint64_t{1}) {
             symbol = s1;
         } else {
-            lit_index -= static_cast<std::int64_t>(left_span + 1ULL);
+            lit_index -= static_cast<std::int64_t>(left_span + std::uint64_t{1});
             symbol = s2;
         }
     }
@@ -1197,7 +1213,7 @@ bool TableFile::ensure_loaded() const {
     const std::uint64_t size = static_cast<std::uint64_t>(end_pos);
     if (size > kMaxTableFileBytes ||
         size > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()) ||
-        (size % 64ULL) != 16ULL) {
+        (size % std::uint64_t{64}) != std::uint64_t{16}) {
         failed_ = true;
         return false;
     }
@@ -1375,7 +1391,8 @@ bool TableFile::parse_wdl_pawnless(const ByteView& view, std::size_t& pos) const
     if (!load_wdl_piece_layouts(view, pos)) {
         return false;
     }
-    if (!advance_pos(pos, static_cast<std::uint64_t>(piece_count_) + 1ULL, view.size()) ||
+    if (!advance_pos(pos, static_cast<std::uint64_t>(piece_count_) + std::uint64_t{1},
+                     view.size()) ||
         !align_even_pos(pos, view.size())) {
         return false;
     }
@@ -1530,7 +1547,8 @@ bool TableFile::parse_dtz_pawnless(const ByteView& view, std::size_t& pos) const
     if (!load_dtz_piece_layout(view, pos)) {
         return false;
     }
-    if (!advance_pos(pos, static_cast<std::uint64_t>(piece_count_) + 1ULL, view.size()) ||
+    if (!advance_pos(pos, static_cast<std::uint64_t>(piece_count_) + std::uint64_t{1},
+                     view.size()) ||
         !align_even_pos(pos, view.size())) {
         return false;
     }
@@ -1551,7 +1569,8 @@ bool TableFile::parse_dtz_pawnless(const ByteView& view, std::size_t& pos) const
                     return false;
                 }
                 dtz_map_slots_[i] = static_cast<std::uint64_t>(pos + 1U) - dtz_map_base_;
-                if (!advance_pos(pos, 1ULL + static_cast<std::uint64_t>(length), view.size())) {
+                if (!advance_pos(pos, std::uint64_t{1} + static_cast<std::uint64_t>(length),
+                                 view.size())) {
                     return false;
                 }
             }
@@ -1564,8 +1583,11 @@ bool TableFile::parse_dtz_pawnless(const ByteView& view, std::size_t& pos) const
                 if (pos + 2U < pos) {
                     return false;
                 }
-                dtz_map_slots_[i] = (static_cast<std::uint64_t>(pos + 2U) - dtz_map_base_) / 2ULL;
-                if (!advance_pos(pos, 2ULL + 2ULL * static_cast<std::uint64_t>(count),
+                dtz_map_slots_[i] =
+                    (static_cast<std::uint64_t>(pos + 2U) - dtz_map_base_) / std::uint64_t{2};
+                if (!advance_pos(pos,
+                                 std::uint64_t{2} +
+                                     std::uint64_t{2} * static_cast<std::uint64_t>(count),
                                  view.size())) {
                     return false;
                 }
@@ -1626,7 +1648,8 @@ bool TableFile::parse_dtz_pawns(const ByteView& view, std::size_t& pos) const {
                         return false;
                     }
                     slice.map_slots[i] = static_cast<std::uint64_t>(pos + 1U) - dtz_map_base_;
-                    if (!advance_pos(pos, 1ULL + static_cast<std::uint64_t>(length), view.size())) {
+                    if (!advance_pos(pos, std::uint64_t{1} + static_cast<std::uint64_t>(length),
+                                     view.size())) {
                         return false;
                     }
                 }
@@ -1643,8 +1666,10 @@ bool TableFile::parse_dtz_pawns(const ByteView& view, std::size_t& pos) const {
                         return false;
                     }
                     slice.map_slots[i] =
-                        (static_cast<std::uint64_t>(pos + 2U) - dtz_map_base_) / 2ULL;
-                    if (!advance_pos(pos, 2ULL + 2ULL * static_cast<std::uint64_t>(count),
+                        (static_cast<std::uint64_t>(pos + 2U) - dtz_map_base_) / std::uint64_t{2};
+                    if (!advance_pos(pos,
+                                     std::uint64_t{2} +
+                                         std::uint64_t{2} * static_cast<std::uint64_t>(count),
                                      view.size())) {
                         return false;
                     }
@@ -1799,21 +1824,26 @@ bool TableFile::encode_piece_index(const PieceLayout& layout,
     const int j2 = (p2 > p0 ? 1 : 0) + (p2 > p1 ? 1 : 0);
     std::uint64_t base = 0;
     if (square_rank_minus_file(p0) != 0) {
-        base = static_cast<std::uint64_t>(kTriKey[p0]) * 63ULL * 62ULL +
-               static_cast<std::uint64_t>(p1 - i1) * 62ULL + static_cast<std::uint64_t>(p2 - j2);
+        base = static_cast<std::uint64_t>(kTriKey[p0]) * std::uint64_t{63} * std::uint64_t{62} +
+               static_cast<std::uint64_t>(p1 - i1) * std::uint64_t{62} +
+               static_cast<std::uint64_t>(p2 - j2);
     } else if (square_rank_minus_file(p1) != 0) {
-        base = 6ULL * 63ULL * 62ULL + static_cast<std::uint64_t>(kDiagKey[p0]) * 28ULL * 62ULL +
-               static_cast<std::uint64_t>(kBelowDiagKey[p1]) * 62ULL +
+        base = std::uint64_t{6} * std::uint64_t{63} * std::uint64_t{62} +
+               static_cast<std::uint64_t>(kDiagKey[p0]) * std::uint64_t{28} * std::uint64_t{62} +
+               static_cast<std::uint64_t>(kBelowDiagKey[p1]) * std::uint64_t{62} +
                static_cast<std::uint64_t>(p2 - j2);
     } else if (square_rank_minus_file(p2) != 0) {
-        base = 6ULL * 63ULL * 62ULL + 4ULL * 28ULL * 62ULL +
-               static_cast<std::uint64_t>(kDiagKey[p0]) * 7ULL * 28ULL +
-               static_cast<std::uint64_t>(kDiagKey[p1] - i1) * 28ULL +
+        base = std::uint64_t{6} * std::uint64_t{63} * std::uint64_t{62} +
+               std::uint64_t{4} * std::uint64_t{28} * std::uint64_t{62} +
+               static_cast<std::uint64_t>(kDiagKey[p0]) * std::uint64_t{7} * std::uint64_t{28} +
+               static_cast<std::uint64_t>(kDiagKey[p1] - i1) * std::uint64_t{28} +
                static_cast<std::uint64_t>(kBelowDiagKey[p2]);
     } else {
-        base = 6ULL * 63ULL * 62ULL + 4ULL * 28ULL * 62ULL + 4ULL * 7ULL * 28ULL +
-               static_cast<std::uint64_t>(kDiagKey[p0]) * 7ULL * 6ULL +
-               static_cast<std::uint64_t>(kDiagKey[p1] - i1) * 6ULL +
+        base = std::uint64_t{6} * std::uint64_t{63} * std::uint64_t{62} +
+               std::uint64_t{4} * std::uint64_t{28} * std::uint64_t{62} +
+               std::uint64_t{4} * std::uint64_t{7} * std::uint64_t{28} +
+               static_cast<std::uint64_t>(kDiagKey[p0]) * std::uint64_t{7} * std::uint64_t{6} +
+               static_cast<std::uint64_t>(kDiagKey[p1] - i1) * std::uint64_t{6} +
                static_cast<std::uint64_t>(kDiagKey[p2] - j2);
     }
     if (layout.weights[0] != 0 &&
@@ -1827,7 +1857,7 @@ bool TableFile::encode_piece_index(const PieceLayout& layout,
         if (run <= 0 || cursor + run > n) {
             return false;
         }
-        std::sort(squares.begin() + cursor, squares.begin() + cursor + run);
+        sort_square_slice(squares, cursor, cursor + run);
         std::uint64_t sum = 0;
         for (int m = cursor; m < cursor + run; ++m) {
             const int sq = squares[static_cast<std::size_t>(m)];
@@ -1910,7 +1940,7 @@ bool TableFile::encode_pawn_index(const PieceLayout& layout,
     int cursor = pawns0;
     const int second_end = pawns0 + pawns1;
     if (second_end > cursor) {
-        std::sort(squares.begin() + cursor, squares.begin() + second_end);
+        sort_square_slice(squares, cursor, second_end);
         std::uint64_t sum = 0;
         for (int m = cursor; m < second_end; ++m) {
             const int sq = squares[static_cast<std::size_t>(m)];
@@ -1936,7 +1966,7 @@ bool TableFile::encode_pawn_index(const PieceLayout& layout,
         if (run <= 0 || cursor + run > n) {
             return false;
         }
-        std::sort(squares.begin() + cursor, squares.begin() + cursor + run);
+        sort_square_slice(squares, cursor, cursor + run);
         std::uint64_t sum = 0;
         for (int m = cursor; m < cursor + run; ++m) {
             const int sq = squares[static_cast<std::size_t>(m)];
@@ -1990,10 +2020,10 @@ bool TableFile::map_dtz_value(const ByteView& view, std::uint8_t flags, std::uin
             value = static_cast<int>(byte);
         } else {
             const std::uint64_t slot_offset = map_slots[slot] + static_cast<std::uint64_t>(raw);
-            if (slot_offset > std::numeric_limits<std::uint64_t>::max() / 2ULL) {
+            if (slot_offset > std::numeric_limits<std::uint64_t>::max() / std::uint64_t{2}) {
                 return false;
             }
-            const std::uint64_t offset = map_base + 2ULL * slot_offset;
+            const std::uint64_t offset = map_base + std::uint64_t{2} * slot_offset;
             if (offset < map_base || offset > static_cast<std::uint64_t>(view.size())) {
                 return false;
             }
@@ -2240,7 +2270,7 @@ bool has_valid_file_header(const std::string& path, bool wdl_kind) {
         return false;
     }
     const std::uint64_t size = static_cast<std::uint64_t>(end_pos);
-    if (size > kMaxTableFileBytes || (size % 64ULL) != 16ULL) {
+    if (size > kMaxTableFileBytes || (size % std::uint64_t{64}) != std::uint64_t{16}) {
         return false;
     }
     in.seekg(0, std::ios::beg);
