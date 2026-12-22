@@ -5,12 +5,14 @@
 История циклов ревью P2–P3 вынесена в [`docs/review-log.md`](docs/review-log.md) (содержимое и даты
 сохранены).
 
-Версии 0.2–0.4 пока не выпускались: теги и GitHub Releases не создавались, P0–P3 — этапы разработки,
-а не релизы. Версия движка в CMake — 0.1.0.
+Промежуточные этапы P0–P5 — этапы разработки, а не релизы: теги и GitHub Releases не
+создавались. Версия движка в CMake и `uci` — `0.1.0`; состояния различаются этапами P* и
+SHA коммитов. Релиз `v1.0.0` запланирован на P6.
 
 ## [Unreleased]
 
 ### Добавлено
+- P3.1: база блока — P3 (`main@637f1bf`, бинарник `pike-p3-637f1bf`, SHA256 `91b490449b2471e97b835e099f9b0b2047f57df092295e83eaf5046adf3ff85e`, bench: `Nodes searched : 4900724`); промежуточные состояния идентифицируются SHA, итог — P3.1.
 - Запланирован P3.1 (issues #28–#38): SEE, staged movegen, RFP, razoring, LMP, IIR, history gravity/countermove/continuation с переносом между ходами, TT static eval/aging/кластеры, time management, настоящий pondering, Syzygy. Correction history отложена (#39).
 - В `training/README.md` добавлен бэклог идей P4 (threats-входы, pawn-pair features, layer stacks, QAT), чтобы не потерять.
 - Опциональные libFuzzer-цели (`PIKE_FUZZ=ON`, вне CI): `pike_fuzz_fen` (FEN round-trip) и `pike_fuzz_uci` (`position`/`go`/`setoption` без запуска поиска и тяжёлых команд), seed-корпус в `fuzz/corpus/`, инструкция — `docs/fuzzing.md`.
@@ -29,6 +31,7 @@
 - P3: минимальный ponder, `searchmoves`, shortcut единственного легального корневого хода и строгая валидация `go` (подробно — [`docs/UCI.md`](docs/UCI.md)).
 
 ### Изменено
+- Документы: убраны отдельные версии документов (`ROADMAP`, `CONCEPT`, `METRICS`, `training/`) и упоминания `v0.2–v0.4`; идентификация — этапы `P*` и SHA коммитов. Зафиксирована база `P3` для блока `P3.1`.
 - CI: изменения только в `docs/**` или `**/*.md` больше не запускают workflow (paths-ignore для push и pull_request); изменения кода/конфигов запускают как раньше.
 - Аудит smoke-тестов стенда (`docs/test-audit.md`): убраны дубли LLR signed-zero, tactics timeout и лишний дубль шестипольного EPD, все `test_rNN_*` переименованы по проверяемому поведению; независимые оракулы, fail-closed проверки и регрессии из CHANGELOG сохранены.
 - Тесты стенда разбиты из монолита `tests/measure_smoke.py` (~12k строк) на модули по подсистемам: `measure_smoke.py`, `ladder_smoke.py`, `tactics_smoke.py`, `referee_smoke.py`, `validate_bench_smoke.py` и `common_smoke.py` (кросс-инструментные адаптеры); общие фикстуры и помощники вынесены в `tests/smoke_common.py`, большие `test_r20…r28_regressions` разбиты на отдельные тесты по блокам, CTest получил отдельную запись на каждый модуль.
@@ -67,7 +70,7 @@
 - База: SF11 классика. Учитель: SF19 d12.
 - Стратегия: beam-5, оценщик + реранкер, practicality внутренний флаг.
 - Ресурсы: CPU — игра, Mac GPU — опыты, Kaggle 2xT4 — учёба сети.
-- Версии документов не являются версией движка: движок пока 0.1.0.
+- Версия движка — 0.1.0.
 
 ### Добавлено
 - P0.1: CMake (C++20, Ninja, `PIKE_SANITIZE`, `PIKE_VERIFY`), CI (Ubuntu/macOS, ASan/UBSan, clang-format), `.clang-format`.
