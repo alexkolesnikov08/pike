@@ -97,10 +97,12 @@ class Searcher {
   public:
     Searcher(Position pos, const SearchLimits& limits, const std::atomic<bool>& stop,
              TranspositionTable& tt, const SearchInfoCallback& on_info,
-             const SearchElapsedCallback& elapsed_ms_fn, SearchState& search_state)
+             const SearchElapsedCallback& elapsed_ms_fn, SearchState& search_state,
+             const std::atomic<bool>* ponderhit)
         : pos_(std::move(pos)), limits_(limits), external_stop_(stop), tt_(tt), on_info_(on_info),
-          elapsed_fn_(elapsed_ms_fn), state_(search_state),
-          tried_quiets_(static_cast<std::size_t>(MAX_PLY)),
+          elapsed_fn_(elapsed_ms_fn), ponderhit_(ponderhit),
+          pondering_(ponderhit != nullptr && !ponderhit->load(std::memory_order_acquire)),
+          state_(search_state), tried_quiets_(static_cast<std::size_t>(MAX_PLY)),
           picker_workspaces_(static_cast<std::size_t>(MAX_PLY)) {
         const auto clamp_ms = [&](long long value) {
             return value < 0 ? value : std::min(value, kMaxTimeBudgetMs);
@@ -120,9 +122,7 @@ class Searcher {
             }
         }
         start_ = Clock::now();
-        if (hard_ms_ >= 0) {
-            deadline_ = start_ + std::chrono::milliseconds(hard_ms_);
-        }
+        origin_ = start_;
         repetition_counts_.reserve(512);
         rep_context_stack_.reserve(256);
         const std::vector<Position::HistoryState> history = pos_.history_states();
@@ -157,6 +157,11 @@ class Searcher {
         path_key_[0] = continuation_key_after(pos_, pos_.last_move());
         state_.decay();
         start_ = Clock::now();
+        origin_ = start_;
+        hit_base_ms_ = 0;
+        iter_start_ms_ = 0;
+        // ponderhit мог прийти между конструктором и стартом run().
+        refresh_ponder_state();
         // Явный depth действует и в комбинации с infinite; без него infinite
         // по-прежнему означает полный поиск до внешнего stop.
         int max_depth =
@@ -206,16 +211,15 @@ class Searcher {
         result.best = fallback;
 
         int prev_score = 0;
-        long long iter_start_ms = 0;
         bool have_prev_iter = false;
         for (int depth = 1; depth <= max_depth; ++depth) {
             if (check_limits()) {
                 break;
             }
-            const long long now_ms = elapsed_ms();
+            const long long now_ms = own_elapsed_ms();
             long long last_iter_duration_ms = 0;
             if (depth > 1 && have_prev_iter) {
-                last_iter_duration_ms = std::max(0LL, now_ms - iter_start_ms);
+                last_iter_duration_ms = std::max(0LL, now_ms - iter_start_ms_);
             }
             // Новую итерацию не начинаем, если прошло больше 50% soft или
             // прогноз следующей итерации (2x времени прошлой) не укладывается
@@ -226,7 +230,7 @@ class Searcher {
                                              last_iter_duration_ms, hard_ms_)) {
                 break;
             }
-            iter_start_ms = now_ms;
+            iter_start_ms_ = now_ms;
             have_prev_iter = true;
 
             root_depth_ = depth;
@@ -287,28 +291,32 @@ class Searcher {
             prev_score = score;
             unstable_last_ = best_changed || root_fail_low || root_fail_high || score_jump;
 
+            std::vector<Move> iter_pv;
+            iter_pv.reserve(static_cast<std::size_t>(pv_length_[0]));
+            for (int i = 0; i < pv_length_[0]; ++i) {
+                iter_pv.push_back(pv_table_[0][i]);
+            }
+            // Пустой PV при непустом best: известная ничейная корневая
+            // позиция (rule50>=100, недостаточный материал и т.п.) —
+            // negamax возвращает 0 до заполнения PV, best остаётся
+            // fallback/предыдущий лучший ход. Инвариант pv[0]==bestmove
+            // требует показать этот ход в info; терминальный корень и
+            // root_no_allowed сюда не попадают (best == MOVE_NONE),
+            // а searchmoves учитывает root_move_allowed.
+            if (iter_pv.empty() && result.best != MOVE_NONE && root_move_allowed(result.best)) {
+                Position root_copy = pos_;
+                if (root_copy.is_legal(result.best)) {
+                    iter_pv.push_back(result.best);
+                }
+            }
+            last_pv_ = iter_pv;
             if (on_info_) {
                 SearchInfo info;
                 info.depth = depth;
                 info.score = score;
                 info.nodes = nodes_;
-                info.time_ms = static_cast<int>(elapsed_ms());
-                for (int i = 0; i < pv_length_[0]; ++i) {
-                    info.pv.push_back(pv_table_[0][i]);
-                }
-                // Пустой PV при непустом best: известная ничейная корневая
-                // позиция (rule50>=100, недостаточный материал и т.п.) —
-                // negamax возвращает 0 до заполнения PV, best остаётся
-                // fallback/предыдущий лучший ход. Инвариант pv[0]==bestmove
-                // требует показать этот ход в info; терминальный корень и
-                // root_no_allowed сюда не попадают (best == MOVE_NONE),
-                // а searchmoves учитывает root_move_allowed.
-                if (info.pv.empty() && result.best != MOVE_NONE && root_move_allowed(result.best)) {
-                    Position root_copy = pos_;
-                    if (root_copy.is_legal(result.best)) {
-                        info.pv.push_back(result.best);
-                    }
-                }
+                info.time_ms = static_cast<int>(raw_elapsed_ms());
+                info.pv = std::move(iter_pv);
                 on_info_(info);
             }
 
@@ -321,17 +329,75 @@ class Searcher {
         }
 
         result.nodes = nodes_;
+        result.ponder = predict_ponder_reply(result.best);
         return result;
     }
 
   private:
     enum class DrawKind { None, Repetition, Fifty, Material };
 
-    long long elapsed_ms() const {
+    long long raw_elapsed_ms() const {
         if (elapsed_fn_) {
             return elapsed_fn_();
         }
         return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start_).count();
+    }
+
+    // Наше время для TM: пока идёт pondering, оно равно 0 (бюджет не
+    // расходуется); после ponderhit отсчёт начинается с момента hit.
+    long long own_elapsed_ms() const {
+        if (pondering_) {
+            return 0;
+        }
+        if (elapsed_fn_) {
+            const long long value = elapsed_fn_() - hit_base_ms_;
+            return value > 0 ? value : 0;
+        }
+        const long long value =
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - origin_).count();
+        return value > 0 ? value : 0;
+    }
+
+    // Переключение pondering -> обычный режим по ponderhit: таймер нашего
+    // бюджета стартует заново от момента hit. Итерация, пересекающая hit,
+    // измеряется только своей частью после hit (iter_start_ms_ = 0).
+    void refresh_ponder_state() {
+        if (!pondering_ || ponderhit_ == nullptr || !ponderhit_->load(std::memory_order_acquire)) {
+            return;
+        }
+        pondering_ = false;
+        origin_ = Clock::now();
+        hit_base_ms_ = raw_elapsed_ms();
+        iter_start_ms_ = 0;
+    }
+
+    // Предсказанный ответ соперника после best: PV[1], если легален после
+    // best, иначе TT-ход дочерней позиции (проверка легальности через копию
+    // Position до do_move).
+    Move predict_ponder_reply(Move best) {
+        if (best == MOVE_NONE) {
+            return MOVE_NONE;
+        }
+        Position child = pos_;
+        if (!child.is_legal(best)) {
+            return MOVE_NONE;
+        }
+        child.make_move(best);
+        const auto legal_reply = [&child](Move candidate) {
+            if (candidate == MOVE_NONE) {
+                return false;
+            }
+            Position probe = child;
+            return probe.is_legal(candidate);
+        };
+        if (last_pv_.size() >= 2 && last_pv_[0] == best && legal_reply(last_pv_[1])) {
+            return last_pv_[1];
+        }
+        const TTEntry* entry = tt_.probe(child.key());
+        if (entry != nullptr && legal_reply(entry->best)) {
+            return entry->best;
+        }
+        return MOVE_NONE;
     }
 
     void remove_key(Key key) {
@@ -534,6 +600,7 @@ class Searcher {
     }
 
     bool check_limits() {
+        refresh_ponder_state();
         if (stopped_) {
             return true;
         }
@@ -541,14 +608,18 @@ class Searcher {
             stopped_ = true;
             return true;
         }
+        // Во время pondering наш TM-дедлайн не действует: время соперника.
+        if (pondering_) {
+            return false;
+        }
         if (elapsed_fn_) {
             // Фейковые часы: дедлайн сравниваем с тем же elapsed, что и
             // soft-гейт, а не с реальным wall-clock.
-            if (hard_ms_ >= 0 && elapsed_ms() >= hard_ms_) {
+            if (hard_ms_ >= 0 && own_elapsed_ms() >= hard_ms_) {
                 stopped_ = true;
                 return true;
             }
-        } else if (deadline_ != Clock::time_point::max() && Clock::now() >= deadline_) {
+        } else if (hard_ms_ >= 0 && Clock::now() >= origin_ + std::chrono::milliseconds(hard_ms_)) {
             stopped_ = true;
             return true;
         }
@@ -1142,13 +1213,18 @@ class Searcher {
     const SearchInfoCallback& on_info_;
     SearchElapsedCallback elapsed_fn_;
     Clock::time_point start_ = Clock::now();
-    Clock::time_point deadline_ = Clock::time_point::max();
+    Clock::time_point origin_ = Clock::now();
+    long long hit_base_ms_ = 0;
+    long long iter_start_ms_ = 0;
+    const std::atomic<bool>* ponderhit_ = nullptr;
+    bool pondering_ = false;
     long long soft_ms_ = -1;
     long long hard_ms_ = -1;
     int root_depth_ = 1;
     std::uint64_t nodes_ = 0;
     bool stopped_ = false;
     bool unstable_last_ = false;
+    std::vector<Move> last_pv_;
     Key rep_context_ = 0;
     std::vector<Key> rep_context_stack_;
     std::unordered_map<Key, int> repetition_counts_;
@@ -1168,10 +1244,12 @@ class Searcher {
 
 SearchResult search(Position pos, const SearchLimits& limits, const std::atomic<bool>& stop,
                     TranspositionTable& tt, const SearchInfoCallback& on_info,
-                    const SearchElapsedCallback& elapsed_ms_fn, SearchState* state) {
+                    const SearchElapsedCallback& elapsed_ms_fn, SearchState* state,
+                    const std::atomic<bool>* ponderhit) {
     SearchState local_state;
     SearchState& heuristics = state != nullptr ? *state : local_state;
-    Searcher searcher(std::move(pos), limits, stop, tt, on_info, elapsed_ms_fn, heuristics);
+    Searcher searcher(std::move(pos), limits, stop, tt, on_info, elapsed_ms_fn, heuristics,
+                      ponderhit);
     return searcher.run();
 }
 

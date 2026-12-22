@@ -54,6 +54,14 @@ class UCI {
     // emit_bestmove=false используют quit/EOF и синхронные команды: GUI уже не
     // ждёт ход, лишний bestmove только ломает протокол.
     void stop_search(bool emit_bestmove = true);
+    // Применимо ли сохранённое предсказание (last bestmove + ponder reply) к
+    // текущей pos_: позиция после нашего хода, ключ совпал, ответ легален.
+    // Читает состояние предсказания под bestmove_mutex_ (пишется из потока
+    // поиска при выдаче bestmove). При true возвращает reply_out.
+    bool prediction_usable(Move& reply_out);
+    // Сохранить last bestmove и предсказанный ответ для следующего go ponder.
+    // Вызывается под удерживаемым bestmove_mutex_.
+    void record_prediction(const Position& searched, const SearchResult& result);
 
     Position pos_;
     std::thread search_thread_;
@@ -77,6 +85,16 @@ class UCI {
     // Переносимое между ходами состояние эвристик поиска; сбрасывается на
     // ucinewgame, сохраняется между position/go без ucinewgame.
     SearchState search_state_;
+    // Предсказание ответа для настоящего pondering: последний напечатанный
+    // bestmove, ключ позиции после него и предсказанный ответ соперника.
+    // Переживает position ... moves M; сбрасывается на ucinewgame и
+    // проверяется на last_move/ключ/легальность перед go ponder.
+    Move last_bestmove_ = MOVE_NONE;
+    Move ponder_reply_ = MOVE_NONE;
+    Key ponder_parent_key_ = 0;
+    // UCI-опция Ponder (check, default false): GUI включает pondering.
+    // Значение сохраняется через ucinewgame; на поиск/вывод ponder не влияет.
+    bool ponder_option_ = false;
 };
 
 } // namespace pike

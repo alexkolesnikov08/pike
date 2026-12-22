@@ -27,7 +27,8 @@ printf 'uci\nisready\nposition startpos\ngo movetime 100\nquit\n' | ./build/pike
 | `bench` | Замер perft-набора P0. |
 | `setoption name Hash value N` | Размер таблицы транспозиций, 1..512 МБ; по умолчанию 32. |
 | `setoption name Move Overhead value N` | Запас на оверхед интерфейса, 0..5000 мс; по умолчанию 30. На явный `go movetime` не влияет. |
-| `ucinewgame` | Очистка таблицы транспозиций и эвристик поиска; `Move Overhead` сохраняется. |
+| `setoption name Ponder value true\|false` | Флаг готовности GUI к pondering (check, по умолчанию `false`); на настоящий `go ponder` и вывод `bestmove ... ponder` не влияет. |
+| `ucinewgame` | Очистка таблицы транспозиций, эвристик поиска и предсказания ponder; `Move Overhead` и `Ponder` сохраняются. |
 
 `ucinewgame` во время поиска сначала останавливает поток поиска.
 
@@ -36,6 +37,10 @@ printf 'uci\nisready\nposition startpos\ngo movetime 100\nquit\n' | ./build/pike
 печатает `info string invalid Move Overhead value` и не меняет текущее;
 валидное останавливает активный поиск и применяется к следующим `go` (кроме
 явного `movetime`). `ucinewgame` значение не сбрасывает.
+`setoption name Ponder value true|false` (имя и значение регистронезависимы)
+принимает только `true`/`false`; иначе печатает `info string invalid Ponder
+value` и не меняет текущее. Валидное значение останавливает активный поиск
+(с подавлением его `bestmove`) и сохраняется через `ucinewgame`.
 
 `setoption name Hash value N` срабатывает только для валидной опции `Hash` (имя и значение
 1..512): невалидная или чужая опция (например, `setoption name Hash value 999` или неизвестное
@@ -106,14 +111,49 @@ soft-гейта и прогноза. `hard` проверяется внутри 
 
 ## Ponder
 
-`Ponder` не рекламируется опцией, но поддерживается минимально:
+`uci` рекламирует `option name Ponder type check default false`; флаг — для GUI
+и на поведение `go ponder`/вывод `ponder` не влияет.
 
-- `go ponder ...` открывает ponder-сессию и не запускает поиск до `ponderhit`/`stop`;
-- после `ponderhit` идёт обычный поиск с лимитами (бюджет времени считается от `ponderhit`) и
-  печатается `bestmove`;
-- `go ponder infinite depth 1` после `ponderhit` завершается и печатает `bestmove`;
-- `stop` до `ponderhit` отдаёт `bestmove`;
-- `position`/`ucinewgame`/`quit`/новый `go` подавляют или заменяют ponder как раньше.
+**Предсказание ответа и `bestmove`.** После обычного поиска печатается
+`bestmove <M> ponder <R>`, если для позиции после `M` есть легальный
+предсказанный ответ `R`: второй ход PV, проверенный на легальность после `M`,
+иначе TT-ход дочерней позиции, проверенный на легальность. На терминале,
+`0000` или без валидного ответа печатается просто `bestmove <M>`. Последний
+`bestmove`, ключ позиции после него и `R` сохраняются в UCI: они переживают
+`position ... moves M`, проверяются на `last_move() == M`, совпадение ключа и
+легальность `R` в текущей позиции и сбрасываются на `ucinewgame`.
+
+**Настоящий pondering (`go ponder` с предсказанием).** Если сохранённое
+предсказание применимо, движок применяет `R` к копии позиции и сразу запускает
+поиск позиции `P+M+R` (уже наш ход), не дожидаясь `ponderhit`. Во время
+pondering поиск идёт за счёт времени соперника: `soft`/`hard`/`movetime`
+нашего бюджета и soft-гейт между итерациями не применяются; ограничения
+`depth`/`nodes`, внешний `stop` и подавление `position`/`ucinewgame`/`quit`/
+нового `go` работают. Если поиск завершился по `depth`/`nodes` до `ponderhit`,
+поток UCI ждёт `ponderhit`/`stop` и не печатает `bestmove` раньше времени.
+Часы для бюджета берутся для стороны хода после `R` (наш ход); `Move Overhead`
+учитывается в `wtime`/`btime`-бюджете, как обычно.
+
+**`ponderhit`.** Продолжается уже идущий поиск (без перезапуска и сброса
+глубины/узлов/эвристик). Наш таймер переключается на момент `ponderhit`:
+`elapsed` для soft-гейта, прогноза и hard-дедлайна (`hit + hard`) отсчитывается
+от hit; время ponder-итераций в наш бюджет и прогноз следующей итерации не
+входит. Если поиск уже завершился до hit и ждал, после `ponderhit` сразу
+печатается `bestmove`. Если `ponderhit` пришёл до старта поиска, поиск сразу
+идёт в обычном режиме с бюджетом от старта.
+
+**`stop` и подавление.** `stop` до `ponderhit` или во время настоящего
+pondering прерывает поиск и отдаёт `bestmove` (если вывод не подавлен);
+`position`/`ucinewgame`/`quit`/новый `go` глушат или заменяют ponder как
+раньше, без двойного `bestmove` и зависания `join`.
+
+**Fallback без предсказания.** Если `go ponder` пришёл без применимого
+предсказания (не было `bestmove ... ponder`, позиция/`last_move` не совпали,
+`R` нелегален), сохраняется прежняя семантика: до `ponderhit`/`stop` поиск не
+запускается и `info` не печатается; после `ponderhit` идёт обычный поиск с
+бюджетом от hit. `go ponder infinite depth 1` после `ponderhit` завершается и
+печатает `bestmove` без `stop`; `go ponder infinite` с `movetime`/часами после
+`ponderhit` завершается по лимиту, без явных лимитов — идёт до `stop`.
 
 ## Ничьи
 

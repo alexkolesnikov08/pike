@@ -84,6 +84,7 @@ void UCI::cmd_uci() {
     send("id author Pike");
     send("option name Hash type spin default 32 min 1 max 512");
     send("option name Move Overhead type spin default 30 min 0 max 5000");
+    send("option name Ponder type check default false");
     send("uciok");
 }
 
@@ -106,7 +107,20 @@ void UCI::cmd_setoption(std::istringstream& is) {
         name += part;
     }
     const std::string lower_name = lower_ascii(name);
-    if (lower_name != "hash" && lower_name != "move overhead") {
+    if (lower_name != "hash" && lower_name != "move overhead" && lower_name != "ponder") {
+        return;
+    }
+    if (lower_name == "ponder") {
+        const std::string lower_value = lower_ascii(value);
+        if (lower_value != "true" && lower_value != "false") {
+            send("info string invalid Ponder value");
+            return;
+        }
+        if (fuzz_mode_) {
+            return;
+        }
+        stop_search(false);
+        ponder_option_ = lower_value == "true";
         return;
     }
     if (lower_name == "move overhead") {
@@ -228,6 +242,50 @@ void UCI::cmd_position(std::istringstream& is) {
     pos_ = std::move(next);
 }
 
+bool UCI::prediction_usable(Move& reply_out) {
+    Move best = MOVE_NONE;
+    Move reply = MOVE_NONE;
+    Key parent_key = 0;
+    {
+        std::lock_guard<std::mutex> lock(bestmove_mutex_);
+        best = last_bestmove_;
+        reply = ponder_reply_;
+        parent_key = ponder_parent_key_;
+    }
+    if (best == MOVE_NONE || reply == MOVE_NONE) {
+        return false;
+    }
+    if (pos_.last_move() != best || pos_.key() != parent_key) {
+        return false;
+    }
+    Position probe = pos_;
+    if (!probe.is_legal(reply)) {
+        return false;
+    }
+    reply_out = reply;
+    return true;
+}
+
+void UCI::record_prediction(const Position& searched, const SearchResult& result) {
+    if (result.best == MOVE_NONE) {
+        last_bestmove_ = MOVE_NONE;
+        ponder_reply_ = MOVE_NONE;
+        ponder_parent_key_ = 0;
+        return;
+    }
+    Position child = searched;
+    if (!child.is_legal(result.best)) {
+        last_bestmove_ = MOVE_NONE;
+        ponder_reply_ = MOVE_NONE;
+        ponder_parent_key_ = 0;
+        return;
+    }
+    child.make_move(result.best);
+    last_bestmove_ = result.best;
+    ponder_reply_ = result.ponder;
+    ponder_parent_key_ = child.key();
+}
+
 void UCI::start_search(const Limits& limits) {
     if (fuzz_mode_) {
         return;
@@ -243,9 +301,19 @@ void UCI::start_search(const Limits& limits) {
         ponderhit_.store(false, std::memory_order_release);
     }
 
-    const Position snapshot = pos_;
+    Position search_pos = pos_;
+    bool ponder_prediction = false;
+    Move predicted_reply = MOVE_NONE;
+    if (limits.ponder && prediction_usable(predicted_reply)) {
+        // Настоящий pondering: сразу ищем позицию после предсказанного
+        // ответа соперника R (теперь наш ход), не дожидаясь ponderhit.
+        search_pos.make_move(predicted_reply);
+        ponder_prediction = true;
+    }
+    const bool wait_before_search = limits.ponder && !ponder_prediction;
     const int move_overhead_ms = move_overhead_ms_;
-    search_thread_ = std::thread([this, snapshot, limits, move_overhead_ms]() {
+    search_thread_ = std::thread([this, search_pos, limits, move_overhead_ms, wait_before_search,
+                                  ponder_prediction]() {
         SearchLimits search_limits;
         search_limits.depth = limits.depth;
         search_limits.nodes = limits.nodes;
@@ -259,7 +327,7 @@ void UCI::start_search(const Limits& limits) {
         // При известном запасе времени против часов соперника soft слегка
         // растёт (с капом по hard). Явный movetime сюда не попадает.
         if (search_limits.movetime < 0) {
-            const Color us = snapshot.side_to_move();
+            const Color us = search_pos.side_to_move();
             const long long raw_remaining = us == WHITE ? limits.wtime : limits.btime;
             const long long raw_increment = us == WHITE ? limits.winc : limits.binc;
             const long long raw_opponent = us == WHITE ? limits.btime : limits.wtime;
@@ -296,12 +364,11 @@ void UCI::start_search(const Limits& limits) {
             send(out.str());
         };
 
-        // Ponder-семантика: до ponderhit (или stop) поиск не запускается,
-        // ponder-сессия просто ждёт. Searcher стартует внутри search()
-        // после ожидания, поэтому тайм-бюджет считается от фактического
-        // старта после ponderhit; расчёт выше — только числа SearchLimits.
-        // Если stop_ уже true, search быстро вернёт fallback-ход.
-        if (limits.ponder) {
+        // Fallback без валидного предсказания: до ponderhit/stop поиск не
+        // запускается, как раньше. При предсказании поиск уже идёт сразу
+        // (search() получает указатель на ponderhit_ и сам переключает
+        // тайм-бюджет на момент hit).
+        if (wait_before_search) {
             std::unique_lock<std::mutex> lock(wait_mutex_);
             wait_cv_.wait(lock, [this] {
                 return ponderhit_.load(std::memory_order_acquire) ||
@@ -309,8 +376,21 @@ void UCI::start_search(const Limits& limits) {
             });
         }
 
-        const SearchResult result =
-            search(snapshot, search_limits, stop_, tt_, on_info, {}, &search_state_);
+        const std::atomic<bool>* ponder_hit_ptr = ponder_prediction ? &ponderhit_ : nullptr;
+        const SearchResult result = search(search_pos, search_limits, stop_, tt_, on_info, {},
+                                           &search_state_, ponder_hit_ptr);
+
+        // Настоящий pondering: поиск мог завершиться по depth/nodes (или
+        // быть остановлен) до ponderhit — bestmove не печатаем, пока GUI не
+        // пришлёт ponderhit или stop.
+        if (limits.ponder && !ponderhit_.load(std::memory_order_acquire) &&
+            !stop_.load(std::memory_order_acquire)) {
+            std::unique_lock<std::mutex> lock(wait_mutex_);
+            wait_cv_.wait(lock, [this] {
+                return ponderhit_.load(std::memory_order_acquire) ||
+                       stop_.load(std::memory_order_acquire);
+            });
+        }
 
         // UCI: в режиме infinite bestmove уходит только после stop, кроме
         // ponder+infinite после ponderhit: поиск там уже стартовал по
@@ -326,7 +406,12 @@ void UCI::start_search(const Limits& limits) {
         {
             std::lock_guard<std::mutex> lock(bestmove_mutex_);
             if (!suppress_bestmove_) {
-                send("bestmove " + move_to_uci(result.best));
+                std::string bestmove_line = "bestmove " + move_to_uci(result.best);
+                if (result.best != MOVE_NONE && result.ponder != MOVE_NONE) {
+                    bestmove_line += " ponder " + move_to_uci(result.ponder);
+                }
+                send(bestmove_line);
+                record_prediction(search_pos, result);
             }
         }
     });
@@ -356,6 +441,7 @@ void UCI::cmd_go(std::istringstream& is) {
     bool mate_warning = false;
     bool in_searchmoves = false;
     int searchmoves_segment = 0;
+    std::vector<std::string> raw_searchmoves;
     const auto is_go_keyword = [](std::string_view keyword) {
         return keyword == "infinite" || keyword == "ponder" || keyword == "searchmoves" ||
                keyword == "mate" || keyword == "wtime" || keyword == "btime" || keyword == "winc" ||
@@ -366,12 +452,10 @@ void UCI::cmd_go(std::istringstream& is) {
     while (is >> token) {
         const std::string keyword = lower_ascii(token);
         if (in_searchmoves && !is_go_keyword(keyword)) {
-            const Move m = pos_.move_from_uci(lower_ascii(token));
-            if (m == MOVE_NONE || !pos_.is_legal(m)) {
-                send("info string invalid move in searchmoves: " + token);
-                return;
-            }
-            limits.searchmoves.push_back(m);
+            // Валидация/легальность — после разбора всей go: при настоящем
+            // pondering с предсказанным ответом ходы относятся к позиции
+            // после R, а не к pos_ (ход соперника).
+            raw_searchmoves.push_back(token);
             ++searchmoves_segment;
             continue;
         }
@@ -464,6 +548,22 @@ void UCI::cmd_go(std::istringstream& is) {
     if (in_searchmoves && searchmoves_segment == 0) {
         send("info string searchmoves requires at least one move");
         return;
+    }
+    if (!raw_searchmoves.empty()) {
+        Position context_pos = pos_;
+        Move predicted_reply = MOVE_NONE;
+        if (limits.ponder && prediction_usable(predicted_reply)) {
+            context_pos.make_move(predicted_reply);
+        }
+        for (const std::string& raw : raw_searchmoves) {
+            Position probe = context_pos;
+            const Move m = probe.move_from_uci(lower_ascii(raw));
+            if (m == MOVE_NONE || !probe.is_legal(m)) {
+                send("info string invalid move in searchmoves: " + raw);
+                return;
+            }
+            limits.searchmoves.push_back(m);
+        }
     }
     // Команда валидна целиком: ровно одно предупреждение про mate
     // (даже при повторных токенах mate), затем старт поиска.
@@ -570,6 +670,12 @@ bool UCI::process_line(const std::string& line) {
         stop_search(false);
         tt_.clear();
         search_state_.clear();
+        {
+            std::lock_guard<std::mutex> lock(bestmove_mutex_);
+            last_bestmove_ = MOVE_NONE;
+            ponder_reply_ = MOVE_NONE;
+            ponder_parent_key_ = 0;
+        }
     } else if (command == "ponderhit") {
         {
             std::lock_guard<std::mutex> lock(wait_mutex_);

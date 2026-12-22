@@ -5032,6 +5032,307 @@ void test_move_parsing() {
     }
 }
 
+void test_ponder_search() {
+    // 1. Во время pondering (ponderhit=false) наш soft/hard/movetime не
+    // ограничивают поиск: идут все глубины до depth-лимита, даже если
+    // часы уже далеко за hard и soft=hard=0/movetime=0.
+    {
+        Position pos;
+        CHECK(pos.set("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"));
+        TranspositionTable tt(1);
+        std::atomic<bool> stop{false};
+        std::atomic<bool> hit{false};
+        long long fake_ms = 1000;
+        std::vector<int> depths;
+        SearchLimits limits;
+        limits.depth = 4;
+        limits.soft_time = 0;
+        limits.hard_time = 0;
+        const SearchResult res = search(
+            pos, limits, stop, tt, [&](const SearchInfo& info) { depths.push_back(info.depth); },
+            [&] { return fake_ms; }, nullptr, &hit);
+        CHECK(res.depth == 4);
+        CHECK(res.nodes > 0);
+        CHECK(depths == std::vector<int>({1, 2, 3, 4}));
+        CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
+        CHECK(res.ponder != MOVE_NONE);
+        Position child = pos;
+        child.make_move(res.best);
+        Position probe = child;
+        CHECK(probe.is_legal(res.ponder));
+    }
+    {
+        // То же для явного movetime=0.
+        Position pos;
+        CHECK(pos.set("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"));
+        TranspositionTable tt(1);
+        std::atomic<bool> stop{false};
+        std::atomic<bool> hit{false};
+        long long fake_ms = 1000;
+        SearchLimits limits;
+        limits.depth = 3;
+        limits.movetime = 0;
+        int info_count = 0;
+        const SearchResult res = search(
+            pos, limits, stop, tt, [&](const SearchInfo&) { ++info_count; },
+            [&] { return fake_ms; }, nullptr, &hit);
+        CHECK(res.depth == 3);
+        CHECK(info_count == 3);
+        CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
+    }
+    {
+        // Nodes-лимит продолжает действовать во время pondering.
+        Position pos;
+        CHECK(pos.set("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"));
+        TranspositionTable tt(1);
+        std::atomic<bool> stop{false};
+        std::atomic<bool> hit{false};
+        long long fake_ms = 0;
+        SearchLimits limits;
+        limits.depth = 8;
+        limits.nodes = 500;
+        limits.movetime = 10;
+        const SearchResult res =
+            search(pos, limits, stop, tt, {}, [&] { return fake_ms; }, nullptr, &hit);
+        CHECK(res.nodes <= 500);
+        CHECK(res.nodes > 0);
+        CHECK(res.depth >= 1);
+        CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
+    }
+
+    // 2. После ponderhit бюджет считается от момента hit, а не от старта
+    // pondering; поиск продолжается с того же места (без рестарта).
+    {
+        Position pos;
+        CHECK(pos.set("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"));
+        TranspositionTable tt(1);
+        std::atomic<bool> stop{false};
+        std::atomic<bool> hit{false};
+        long long fake_ms = 0;
+        std::vector<int> depths;
+        std::vector<std::uint64_t> nodes_at_depth;
+        SearchLimits limits;
+        limits.depth = 6;
+        limits.soft_time = 400;
+        limits.hard_time = 10000;
+        const SearchResult res = search(
+            pos, limits, stop, tt,
+            [&](const SearchInfo& info) {
+                depths.push_back(info.depth);
+                nodes_at_depth.push_back(info.nodes);
+                if (info.depth == 1) {
+                    // До hit время уже больше soft/2 и soft — должно
+                    // игнорироваться в ponder-режиме.
+                    fake_ms = 700;
+                } else if (info.depth == 2) {
+                    hit.store(true, std::memory_order_release);
+                    fake_ms = 5000; // hit_base_ms_ зафиксирует 5000
+                } else if (info.depth == 3) {
+                    // 150 мс после hit: > soft/2 (200? нет), но прогноз
+                    // 2*150=300 не укладывается в soft=400 -> стоп.
+                    fake_ms = 5150;
+                }
+            },
+            [&] { return fake_ms; }, nullptr, &hit);
+        CHECK(depths == std::vector<int>({1, 2, 3}));
+        CHECK(res.depth == 3);
+        CHECK(nodes_at_depth.size() == 3);
+        CHECK(res.nodes > nodes_at_depth[1]);
+        CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
+    }
+    {
+        // Hard-дедлайн после hit: hard=100 мс от hit (raw=5000 -> 5100),
+        // а не от старта поиска (иначе стоп был бы на depth 2).
+        Position pos;
+        CHECK(pos.set("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"));
+        TranspositionTable tt(1);
+        std::atomic<bool> stop{false};
+        std::atomic<bool> hit{false};
+        long long fake_ms = 0;
+        std::vector<int> depths;
+        SearchLimits limits;
+        limits.depth = 6;
+        limits.soft_time = 10000;
+        limits.hard_time = 100;
+        const SearchResult res = search(
+            pos, limits, stop, tt,
+            [&](const SearchInfo& info) {
+                depths.push_back(info.depth);
+                if (info.depth == 1) {
+                    fake_ms = 1000; // до hit hard=100 уже превышен — игнор
+                } else if (info.depth == 2) {
+                    hit.store(true, std::memory_order_release);
+                    fake_ms = 5000;
+                } else if (info.depth == 3) {
+                    fake_ms = 5100; // ровно hard от hit -> стоп до depth 4
+                }
+            },
+            [&] { return fake_ms; }, nullptr, &hit);
+        CHECK(depths == std::vector<int>({1, 2, 3}));
+        CHECK(res.depth == 3);
+        CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
+    }
+
+    // 3. ponderhit до старта поиска: сразу обычный режим, бюджет от старта.
+    {
+        Position pos;
+        CHECK(pos.set("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"));
+        TranspositionTable tt(1);
+        std::atomic<bool> stop{false};
+        std::atomic<bool> hit{true};
+        long long fake_ms = 0;
+        int info_count = 0;
+        SearchLimits limits;
+        limits.depth = 6;
+        limits.movetime = 100;
+        const SearchResult res = search(
+            pos, limits, stop, tt,
+            [&](const SearchInfo& info) {
+                ++info_count;
+                if (info.depth == 1) {
+                    fake_ms = 99;
+                } else if (info.depth == 2) {
+                    fake_ms = 100; // hard от старта: дальше не идём
+                }
+            },
+            [&] { return fake_ms; }, nullptr, &hit);
+        CHECK(res.depth == 2);
+        CHECK(info_count == 2);
+        CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
+    }
+    {
+        // Контроль: тот же hit=true, но без ponder-указателя — то же время.
+        Position pos;
+        CHECK(pos.set("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"));
+        TranspositionTable tt(1);
+        std::atomic<bool> stop{false};
+        long long fake_ms = 0;
+        int info_count = 0;
+        SearchLimits limits;
+        limits.depth = 6;
+        limits.movetime = 100;
+        const SearchResult res = search(
+            pos, limits, stop, tt,
+            [&](const SearchInfo& info) {
+                ++info_count;
+                if (info.depth == 1) {
+                    fake_ms = 99;
+                } else if (info.depth == 2) {
+                    fake_ms = 100;
+                }
+            },
+            [&] { return fake_ms; });
+        CHECK(res.depth == 2);
+        CHECK(info_count == 2);
+    }
+
+    // 4. stop во время pondering прерывает поиск без ponderhit.
+    {
+        Position pos;
+        CHECK(pos.set("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"));
+        TranspositionTable tt(1);
+        std::atomic<bool> stop{false};
+        std::atomic<bool> hit{false};
+        long long fake_ms = 1000;
+        int info_count = 0;
+        SearchLimits limits;
+        limits.depth = 8;
+        limits.movetime = 1;
+        const SearchResult res = search(
+            pos, limits, stop, tt,
+            [&](const SearchInfo& info) {
+                ++info_count;
+                if (info.depth == 2) {
+                    stop.store(true, std::memory_order_release);
+                }
+            },
+            [&] { return fake_ms; }, nullptr, &hit);
+        CHECK(res.depth == 2);
+        CHECK(info_count == 2);
+        CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
+        CHECK(res.ponder != MOVE_NONE);
+    }
+
+    // 5. Предсказание ответа из PV и fallback из TT дочерней позиции.
+    {
+        Position pos;
+        CHECK(pos.set("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"));
+        TranspositionTable tt(1);
+        std::atomic<bool> stop{false};
+        SearchLimits limits;
+        limits.depth = 3;
+        SearchInfo last;
+        const SearchResult res =
+            search(pos, limits, stop, tt, [&](const SearchInfo& info) { last = info; });
+        CHECK(res.ponder != MOVE_NONE);
+        CHECK(last.pv.size() >= 2);
+        CHECK(last.pv[0] == res.best);
+        CHECK(res.ponder == last.pv[1]);
+        Position child = pos;
+        child.make_move(res.best);
+        Position probe = child;
+        CHECK(probe.is_legal(res.ponder));
+
+        // TT-fallback: поиск остановлен до первой итерации (movetime=0),
+        // PV пуст, но в TT дочерней позиции есть легальный ответ.
+        TranspositionTable tt_empty(1);
+        SearchLimits stop_limits;
+        stop_limits.movetime = 0;
+        std::atomic<bool> stop2{false};
+        const SearchResult stopped = search(pos, stop_limits, stop2, tt_empty);
+        CHECK(stopped.best != MOVE_NONE && pos.is_legal(stopped.best));
+        CHECK(stopped.depth == 0);
+        CHECK(stopped.ponder == MOVE_NONE);
+
+        Position tt_child = pos;
+        tt_child.make_move(stopped.best);
+        Move legal_reply = MOVE_NONE;
+        MoveList moves;
+        generate_pseudo_legal(tt_child, moves);
+        for (int i = 0; i < moves.size; ++i) {
+            Position probe = tt_child;
+            if (probe.is_legal(moves.moves[i])) {
+                legal_reply = moves.moves[i];
+                break;
+            }
+        }
+        CHECK(legal_reply != MOVE_NONE);
+        TranspositionTable tt_reply(1);
+        tt_reply.store(tt_child.key(), 0, 5, 0, TT_EXACT, legal_reply, tt_child.rule50());
+        {
+            std::atomic<bool> stop3{false};
+            const SearchResult res_tt = search(pos, stop_limits, stop3, tt_reply);
+            CHECK(res_tt.best == stopped.best);
+            CHECK(res_tt.ponder == legal_reply);
+        }
+        // Нелегальный TT-ход после best не становится предсказанием.
+        const Move white_move = pos.move_from_uci("e2e4");
+        CHECK(white_move != MOVE_NONE);
+        CHECK(!tt_child.is_legal(white_move));
+        TranspositionTable tt_bad(1);
+        tt_bad.store(tt_child.key(), 0, 5, 0, TT_EXACT, white_move, tt_child.rule50());
+        {
+            std::atomic<bool> stop4{false};
+            const SearchResult res_bad = search(pos, stop_limits, stop4, tt_bad);
+            CHECK(res_bad.best == stopped.best);
+            CHECK(res_bad.ponder == MOVE_NONE);
+        }
+    }
+    {
+        // Терминальный корень (мат): best=0000, предсказания нет.
+        Position mated;
+        CHECK(mated.set("7k/6Q1/6K1/8/8/8/8/8 b - - 0 1"));
+        CHECK(mated.in_check());
+        TranspositionTable tt(1);
+        std::atomic<bool> stop{false};
+        SearchLimits limits;
+        limits.depth = 2;
+        const SearchResult res = search(mated, limits, stop, tt);
+        CHECK(res.best == MOVE_NONE);
+        CHECK(res.ponder == MOVE_NONE);
+    }
+}
+
 void run_perft_cases(const PerftCase* cases, std::size_t count) {
     for (std::size_t i = 0; i < count; ++i) {
         const PerftCase& tc = cases[i];
@@ -5105,6 +5406,7 @@ int main(int argc, char** argv) {
         test_search_lmp();
         test_search_iir();
         test_search_history_persistence();
+        test_ponder_search();
         run_perft_cases(kQuickPerft, sizeof(kQuickPerft) / sizeof(kQuickPerft[0]));
         run_perft_cases(kFullPerft, sizeof(kFullPerft) / sizeof(kFullPerft[0]));
     } else if (quick_only) {
@@ -5136,6 +5438,7 @@ int main(int argc, char** argv) {
         test_search_lmp();
         test_search_iir();
         test_search_history_persistence();
+        test_ponder_search();
         run_perft_cases(kQuickPerft, sizeof(kQuickPerft) / sizeof(kQuickPerft[0]));
     }
 

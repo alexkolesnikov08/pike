@@ -40,6 +40,10 @@ struct SearchResult {
     int score = 0;
     int depth = 0;
     std::uint64_t nodes = 0;
+    // Предсказанный ответ соперника после best: второй ход PV (если он
+    // легален после best), иначе TT-ход дочерней позиции, проверенный на
+    // легальность. MOVE_NONE — предсказания нет (терминал/0000/нет данных).
+    Move ponder = MOVE_NONE;
 };
 
 using SearchInfoCallback = std::function<void(const SearchInfo&)>;
@@ -300,8 +304,13 @@ class SearchState {
 // state == nullptr — свежее локальное SearchState на один вызов (история не
 // переносится); state != nullptr — эвристики затухают в начале поиска и
 // обновляются на месте, оставаясь доступными для следующих вызовов.
+// ponderhit != nullptr — старт в режиме pondering (до ponderhit внешние
+// soft/hard/movetime не ограничивают поиск; после ponderhit бюджет времени
+// отсчитывается от момента hit). Если *ponderhit уже true на старте, поиск
+// идёт в обычном режиме с начала. nullptr — обычный поиск.
 SearchResult search(Position pos, const SearchLimits& limits, const std::atomic<bool>& stop,
                     TranspositionTable& tt, const SearchInfoCallback& on_info = {},
-                    const SearchElapsedCallback& elapsed_ms_fn = {}, SearchState* state = nullptr);
+                    const SearchElapsedCallback& elapsed_ms_fn = {}, SearchState* state = nullptr,
+                    const std::atomic<bool>* ponderhit = nullptr);
 
 } // namespace pike
