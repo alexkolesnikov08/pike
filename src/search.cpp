@@ -695,6 +695,21 @@ class Searcher {
             return static_eval_value;
         };
 
+        // Reverse futility pruning (RFP): не-PV узел вне шаха; если статическая
+        // оценка выше beta на margin*depth, сразу fail-soft возврат оценки.
+        // Гарды: ply > 0 (не корень), depth 1..8, rule50 < 90, beta не матовая
+        // оценка, не шах, не PV (см. rfp_*). Пат не даёт ложный cutoff:
+        // has_legal_move() проверяется только при срабатывании порога, иначе
+        // узел идёт обычным поиском и вернёт 0 при отсутствии ходов.
+        // Оценка эвристическая, в TT не пишется (ранний return до записи).
+        if (rfp_applicable(depth, ply, pv_node, in_check, pos_.rule50(), beta)) {
+            const int rfp_eval = get_static_eval();
+            if (rfp_margin_ok(rfp_eval, beta, depth) &&
+                rfp_cutoff(rfp_eval, beta, depth, has_legal_move())) {
+                return rfp_eval;
+            }
+        }
+
         // Null move pruning: R=2, d>=3, не в шахе, есть не пешечный материал,
         // вдали от 50-ходовой ничьей и только если есть хотя бы один легальный
         // ход (иначе пат можно было бы отсечь ненулевой оценкой).
@@ -1016,6 +1031,34 @@ int lmr_reduction(int depth, int legal) {
 
 bool check_extension_allowed(int depth, int ply, int root_depth) noexcept {
     return depth < 64 && static_cast<long long>(ply) < 2LL * static_cast<long long>(root_depth);
+}
+
+bool rfp_applicable(int depth, int ply, bool pv_node, bool in_check, int rule50,
+                    int beta) noexcept {
+    if (pv_node || in_check || ply <= 0) {
+        return false;
+    }
+    if (depth < 1 || depth > kRfpMaxDepth) {
+        return false;
+    }
+    if (rule50 >= kRfpRule50Limit) {
+        return false;
+    }
+    // Матовые/бесконечные границы окна: не путать cp-оценку с MATE/INF.
+    return beta > -MATE + MAX_PLY && beta < MATE - MAX_PLY;
+}
+
+bool rfp_margin_ok(int static_eval, int beta, int depth) noexcept {
+    if (depth < 1 || depth > kRfpMaxDepth) {
+        return false;
+    }
+    const long long threshold =
+        static_cast<long long>(beta) + static_cast<long long>(kRfpMargin) * depth;
+    return static_cast<long long>(static_eval) >= threshold;
+}
+
+bool rfp_cutoff(int static_eval, int beta, int depth, bool has_legal_move) noexcept {
+    return has_legal_move && rfp_margin_ok(static_eval, beta, depth);
 }
 
 TimeBudget compute_time_budget(long long remaining_ms, long long increment_ms, int movestogo) {

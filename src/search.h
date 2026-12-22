@@ -79,6 +79,28 @@ int lmr_reduction(int depth, int legal);
 // ply < 2*root_depth (глубина текущей итерации). Чистая функция.
 bool check_extension_allowed(int depth, int ply, int root_depth) noexcept;
 
+// Reverse futility pruning (RFP): базовые консервативные коэффициенты.
+// Порог растёт линейно с глубиной (margin * depth), глубже kRfpMaxDepth
+// отсечение не применяется; вблизи 50-ходовой ничьей (rule50 >= 90, как у
+// NMP) RFP выключен. Значения подобраны без тюнинга, с запасом: 640 cp на
+// глубине 8 отсекают только позиции с явным перевесом над beta.
+constexpr int kRfpMargin = 80;
+constexpr int kRfpMaxDepth = 8;
+constexpr int kRfpRule50Limit = 90;
+
+// Условия применимости RFP к узлу: не-PV, не корень (ply > 0), не шах,
+// глубина 1..kRfpMaxDepth, rule50 < kRfpRule50Limit, beta не в матовой
+// области (|beta| < MATE - MAX_PLY). Чистая функция.
+bool rfp_applicable(int depth, int ply, bool pv_node, bool in_check, int rule50, int beta) noexcept;
+
+// RFP-порог: static_eval >= beta + kRfpMargin * depth. Чистая функция.
+bool rfp_margin_ok(int static_eval, int beta, int depth) noexcept;
+
+// RFP-отсечение с гардом терминальности: без легального хода (пат/мат) на
+// узле отсечения нет, чтобы статическая оценка не подменила 0/мат. Возврат
+// static_eval при срабатывании — fail-soft (>= beta). Чистая функция.
+bool rfp_cutoff(int static_eval, int beta, int depth, bool has_legal_move) noexcept;
+
 // Поиск работает с копией позиции. stop читается из другого потока.
 SearchResult search(Position pos, const SearchLimits& limits, const std::atomic<bool>& stop,
                     TranspositionTable& tt, const SearchInfoCallback& on_info = {},
