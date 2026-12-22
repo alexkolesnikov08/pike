@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+from pathlib import Path
 
 MOVE_RE = re.compile(
     r"^bestmove ([a-h][1-8][a-h][1-8][qrbn]?|0000)(?: ponder ([a-h][1-8][a-h][1-8][qrbn]?))?$"
@@ -281,18 +282,23 @@ def is_valid_position_command(tokens: list[str]) -> bool:
 
 
 def is_valid_setoption_command(tokens: list[str]) -> bool:
-    """Валидность setoption по cmd_setoption: Hash (1..512) или Move Overhead
-    (0..5000), значение строго целое; прочий name и отсутствующее/битое value
-    движок молча или с ошибкой отвергает, поиск не глуша. Токены после value
-    движок игнорирует."""
+    """Валидность setoption по cmd_setoption: Hash (1..512), Move Overhead
+    (0..5000), Ponder/Syzygy (строгое значение) и SyzygyPath (строка — весь
+    остаток строки после value). Прочий name и отсутствующее/битое value
+    движок молча или с ошибкой отвергает, поиск не глуша. Для не-строковых
+    опций токены после value движок игнорирует."""
     if len(tokens) < 2 or tokens[1].lower() != "name":
         return False
     value_index = next(
         (i for i in range(2, len(tokens)) if tokens[i].lower() == "value"), None
     )
-    if value_index is None or value_index + 1 >= len(tokens):
+    if value_index is None:
         return False
     name = " ".join(tokens[2:value_index]).lower()
+    if name == "syzygypath":
+        return True
+    if value_index + 1 >= len(tokens):
+        return False
     value = _strict_int_token(tokens[value_index + 1])
     if name == "hash":
         return value is not None and 1 <= value <= 512
@@ -303,6 +309,15 @@ def is_valid_setoption_command(tokens: list[str]) -> bool:
             "true",
             "false",
         )
+    if name == "syzygyprobedepth":
+        return value is not None and 1 <= value <= 100
+    if name == "syzygy50moverule":
+        return len(tokens) == value_index + 2 and tokens[value_index + 1].lower() in (
+            "true",
+            "false",
+        )
+    if name == "syzygyprobelimit":
+        return value is not None and 0 <= value <= 7
     return False
 
 
@@ -2021,6 +2036,13 @@ def check_stale_pv_after_suppression_selftests() -> None:
     assert is_valid_suppress_command("SETOPTION NAME MOVE OVERHEAD VALUE 30".split())
     assert is_valid_suppress_command("setoption name Ponder value true".split())
     assert is_valid_suppress_command("SETOPTION NAME PONDER VALUE false".split())
+    assert is_valid_suppress_command(
+        "setoption name SyzygyPath value /tmp/with spaces:/other".split()
+    )
+    assert is_valid_suppress_command("setoption name SyzygyPath value".split())
+    assert is_valid_suppress_command("setoption name SyzygyProbeDepth value 100".split())
+    assert is_valid_suppress_command("setoption name Syzygy50MoveRule value false".split())
+    assert is_valid_suppress_command("setoption name SyzygyProbeLimit value 0".split())
     assert is_valid_suppress_command("perft 6".split())
     assert is_valid_suppress_command("ucinewgame".split())
     assert is_valid_suppress_command("bench".split())
@@ -2049,6 +2071,12 @@ def check_stale_pv_after_suppression_selftests() -> None:
         "setoption name Ponder",
         "setoption name Move value 100",
         "setoption name Threads value 4",
+        "setoption name SyzygyPath",
+        "setoption name SyzygyProbeDepth value 0",
+        "setoption name SyzygyProbeDepth value 101",
+        "setoption name SyzygyProbeDepth value abc",
+        "setoption name Syzygy50MoveRule value maybe",
+        "setoption name SyzygyProbeLimit value 8",
         "perft 0",
         "perft 7",
         "perft 1 extra",
@@ -3833,6 +3861,20 @@ def main() -> int:
         assert any(
             s == "option name Ponder type check default false" for s in uci_seen
         ), uci_seen
+        assert any(
+            s == "option name SyzygyPath type string default <empty>" for s in uci_seen
+        ), uci_seen
+        assert any(
+            s == "option name SyzygyProbeDepth type spin default 1 min 1 max 100"
+            for s in uci_seen
+        ), uci_seen
+        assert any(
+            s == "option name Syzygy50MoveRule type check default true" for s in uci_seen
+        ), uci_seen
+        assert any(
+            s == "option name SyzygyProbeLimit type spin default 7 min 0 max 7"
+            for s in uci_seen
+        ), uci_seen
 
         engine.send("isready")
         engine.expect_prefix("readyok", 10.0)
@@ -3964,6 +4006,155 @@ def main() -> int:
         engine.send("setoption name Move Overhead value 30")
         engine.send("isready")
         engine.expect_prefix("readyok", 10.0)
+
+        # Syzygy: опции, загрузка фикстур, TB-оценки, фильтрация/PV,
+        # 50-ходовое правило, лимит, ucinewgame, пустой путь и валидация.
+        fixture_dir = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "syzygy"
+        assert fixture_dir.is_dir(), fixture_dir
+        for bad_cmd, expected_msg in (
+            ("setoption name SyzygyProbeDepth value 0",
+             "info string invalid SyzygyProbeDepth value"),
+            ("setoption name SyzygyProbeDepth value 101",
+             "info string invalid SyzygyProbeDepth value"),
+            ("setoption name SyzygyProbeDepth value abc",
+             "info string invalid SyzygyProbeDepth value"),
+            ("setoption name Syzygy50MoveRule value maybe",
+             "info string invalid Syzygy50MoveRule value"),
+            ("setoption name SyzygyProbeLimit value 8",
+             "info string invalid SyzygyProbeLimit value"),
+            ("setoption name SyzygyProbeLimit value -1",
+             "info string invalid SyzygyProbeLimit value"),
+            ("setoption name SyzygyPath",
+             "info string invalid SyzygyPath value"),
+        ):
+            engine.send(bad_cmd)
+            line, _ = engine.wait_line(
+                lambda s, m=expected_msg: s == m, 2.0, expected_msg
+            )
+            assert line == expected_msg, (bad_cmd, line)
+
+        # Многословный путь: несуществующий каталог с пробелами + фикстуры.
+        engine.send(
+            f"setoption name SyzygyPath value /no such syzygy dir:{fixture_dir}"
+        )
+        line, _ = engine.wait_line(
+            lambda s: "Syzygy tables loaded" in s, 5.0, "Syzygy load message"
+        )
+        assert line == "info string Syzygy tables loaded: 7 WDL, 7 DTZ", line
+        engine.send("isready")
+        engine.expect_prefix("readyok", 10.0)
+
+        def syzygy_go(
+            fen: str, go_cmd: str, score_pattern: re.Pattern[str], label: str
+        ) -> tuple[str, list[str]]:
+            engine.send(f"position fen {fen}")
+            engine.send(go_cmd)
+            line, seen = engine.wait_line(bestmove_predicate, 10.0, label)
+            assert_legal_bestmove(engine, line)
+            infos = [s for s in seen if s.startswith("info depth ")]
+            assert infos, (label, seen)
+            for info_line in infos:
+                validate_info_depth_line(info_line)
+            last = infos[-1]
+            assert score_pattern.search(last), (label, last)
+            pv = validate_info_depth_line(last)
+            best, _ = parse_bestmove(line)
+            assert pv and pv[0] == best, (label, pv, best, last)
+            assert_legal_pv(fen, pv, label)
+            engine.assert_no_extra_bestmove(0.02)
+            return line, pv
+
+        kqk_win = "4k3/8/8/8/8/8/8/4KQ2 w - - 0 1"
+        kqk_loss = "4k3/8/8/8/8/8/8/4KQ2 b - - 0 1"
+        cp_tb_win = re.compile(r"\bscore cp 20000\b")
+        cp_tb_loss = re.compile(r"\bscore cp -20000\b")
+        cp_draw = re.compile(r"\bscore cp 0\b")
+
+        line, pv = syzygy_go(kqk_win, "go depth 4", cp_tb_win, "syzygy KQvK win")
+        assert len(pv) > 1, pv
+        assert parse_bestmove(line)[0] == "f1f6", line
+        syzygy_go(kqk_loss, "go depth 3", cp_tb_loss, "syzygy KQvK loss")
+        _, draw_pv = syzygy_go(
+            "4k3/8/8/8/8/8/8/4KB2 w - - 0 1",
+            "go depth 2",
+            cp_draw,
+            "syzygy KBvK draw",
+        )
+        assert len(draw_pv) > 1, draw_pv
+        syzygy_go(
+            "4k3/8/8/8/8/8/1B6/4K2b w - - 0 1",
+            "go depth 2",
+            cp_draw,
+            "syzygy KBvKB draw",
+        )
+        engine.send("position fen 7k/5Q2/6K1/8/8/8/8/8 b - - 0 1")
+        engine.send("go depth 2")
+        stale_line, stale_seen = engine.wait_line(
+            bestmove_predicate, 5.0, "syzygy stalemate draw"
+        )
+        assert stale_line == "bestmove 0000", stale_line
+        stale_infos = [s for s in stale_seen if s.startswith("info depth ")]
+        assert stale_infos and cp_draw.search(stale_infos[-1]), stale_seen
+        engine.assert_no_extra_bestmove(0.02)
+
+        # 50-ходовое правило: при rule50=90 и включённом правиле — ничья,
+        # при выключенном — TB-победа; ucinewgame сохраняет опции и таблицы.
+        fen_rule50 = "4k3/8/8/8/8/8/8/4KQ2 w - - 90 1"
+        syzygy_go(fen_rule50, "go depth 2", cp_draw, "syzygy rule50 draw")
+        engine.send("setoption name Syzygy50MoveRule value false")
+        engine.send("isready")
+        engine.expect_prefix("readyok", 10.0)
+        syzygy_go(fen_rule50, "go depth 2", cp_tb_win, "syzygy rule50 disabled")
+        engine.send("ucinewgame")
+        engine.send("isready")
+        engine.expect_prefix("readyok", 10.0)
+        syzygy_go(fen_rule50, "go depth 2", cp_tb_win, "syzygy ucinewgame keeps rule50")
+        engine.send("setoption name Syzygy50MoveRule value true")
+        engine.send("isready")
+        engine.expect_prefix("readyok", 10.0)
+        syzygy_go(kqk_win, "go depth 2", cp_tb_win, "syzygy ucinewgame keeps tables")
+
+        # SyzygyProbeLimit=0 отключает таблицы (поведение как без TB).
+        engine.send("setoption name SyzygyProbeLimit value 0")
+        engine.send("isready")
+        engine.expect_prefix("readyok", 10.0)
+        engine.send(f"position fen {kqk_win}")
+        engine.send("go depth 2")
+        line, seen = engine.wait_line(bestmove_predicate, 5.0, "syzygy limit0")
+        assert_legal_bestmove(engine, line)
+        assert not any("score cp 20000" in s for s in seen), seen
+        engine.assert_no_extra_bestmove(0.02)
+        engine.send("setoption name SyzygyProbeLimit value 7")
+        engine.send("isready")
+        engine.expect_prefix("readyok", 10.0)
+        syzygy_go(kqk_win, "go depth 2", cp_tb_win, "syzygy limit restored")
+
+        # Валидный Syzygy-setoption во время активного поиска его глушит.
+        engine.send("position startpos")
+        engine.send("go infinite")
+        time.sleep(0.1)
+        engine.send("setoption name SyzygyProbeDepth value 2")
+        engine.send("isready")
+        engine.expect_prefix("readyok", 5.0)
+        engine.assert_no_extra_bestmove(0.02)
+        engine.send("setoption name SyzygyProbeDepth value 1")
+        engine.send("isready")
+        engine.expect_prefix("readyok", 10.0)
+
+        # Пустой SyzygyPath отключает таблицы.
+        engine.send("setoption name SyzygyPath value")
+        line, _ = engine.wait_line(
+            lambda s: "Syzygy tables loaded" in s, 5.0, "Syzygy clear message"
+        )
+        assert line == "info string Syzygy tables loaded: 0 WDL, 0 DTZ", line
+        engine.send("isready")
+        engine.expect_prefix("readyok", 10.0)
+        engine.send(f"position fen {kqk_win}")
+        engine.send("go depth 2")
+        line, seen = engine.wait_line(bestmove_predicate, 5.0, "syzygy cleared")
+        assert_legal_bestmove(engine, line)
+        assert not any("score cp 20000" in s for s in seen), seen
+        engine.assert_no_extra_bestmove(0.02)
 
         # setoption/ucinewgame во время go infinite не должны гоняться с TT:
         # поток поиска обязан остановиться до изменения таблицы.

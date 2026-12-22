@@ -4,6 +4,7 @@
 #include "movepicker.h"
 #include "search.h"
 #include "see.h"
+#include "syzygy.h"
 #include "tt.h"
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <unordered_map>
 #include <utility>
 
@@ -93,17 +95,49 @@ int continuation_key_of_move(const Position& pos, Move m) {
     return int(type_of(pc)) * SQUARE_NB + to_sq(m);
 }
 
+// Есть ли у стороны хода легальный ход (позиция восстанавливается).
+bool has_legal_move_in(Position& pos) {
+    MoveList list;
+    generate_pseudo_legal(pos, list);
+    for (int i = 0; i < list.size; ++i) {
+        const Move m = list.moves[i];
+        pos.make_move(m);
+        const bool legal = !pos.is_attacked(pos.king_square(~pos.side_to_move()), pos.occupied(),
+                                            pos.side_to_move());
+        pos.unmake_move(m);
+        if (legal) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int tb_dtz_before_zeroing(int wdl) {
+    const int sign = (wdl > 0 ? 1 : 0) - (wdl < 0 ? 1 : 0);
+    const int mag = std::abs(wdl) == 2 ? 1 : 101;
+    return sign * mag;
+}
+
+constexpr int kTbPvMaxPlies = 20;
+
 class Searcher {
   public:
     Searcher(Position pos, const SearchLimits& limits, const std::atomic<bool>& stop,
              TranspositionTable& tt, const SearchInfoCallback& on_info,
              const SearchElapsedCallback& elapsed_ms_fn, SearchState& search_state,
-             const std::atomic<bool>* ponderhit)
+             const std::atomic<bool>* ponderhit, const SearchTablebaseConfig* tablebase)
         : pos_(std::move(pos)), limits_(limits), external_stop_(stop), tt_(tt), on_info_(on_info),
           elapsed_fn_(elapsed_ms_fn), ponderhit_(ponderhit),
           pondering_(ponderhit != nullptr && !ponderhit->load(std::memory_order_acquire)),
           state_(search_state), tried_quiets_(static_cast<std::size_t>(MAX_PLY)),
           picker_workspaces_(static_cast<std::size_t>(MAX_PLY)) {
+        if (tablebase != nullptr && tablebase->tb != nullptr && tablebase->probe_limit > 0) {
+            tb_config_ = *tablebase;
+            tb_config_.probe_limit = std::clamp(tb_config_.probe_limit, 0, 7);
+            tb_config_.probe_depth = std::max(1, tb_config_.probe_depth);
+            tb_ = tb_config_.tb;
+            tb_active_ = tb_ != nullptr && !tb_->empty() && tb_config_.probe_limit > 0;
+        }
         const auto clamp_ms = [&](long long value) {
             return value < 0 ? value : std::min(value, kMaxTimeBudgetMs);
         };
@@ -176,8 +210,8 @@ class Searcher {
         // 2147483647) зажимаются до kMaxSearchDepth. Инкремент ++depth в
         // заголовке цикла переполниться не может, итераций не больше 128.
         max_depth = std::min(max_depth, kMaxSearchDepth);
-        const RootMoves root_moves = first_legal_moves();
-        const Move fallback = root_moves.first;
+        RootMoves root_moves = first_legal_moves();
+        Move fallback = root_moves.first;
         // Терминальный корень (мат/пат) и известная корневая ничья глубже
         // не ищутся: negamax на каждой глубине вернул бы тот же результат.
         // В infinite это особенно важно — выход по мату ниже отключён, а
@@ -196,14 +230,34 @@ class Searcher {
         const bool root_known_draw = !root_mated && draw_kind(0) != DrawKind::None;
         // Нет разрешённых ходов при непустой позиции: одна итерация
         // (negamax на корне вернёт нейтральный 0), без flood по глубинам.
-        const bool root_no_allowed = fallback == MOVE_NONE && actual_has_legal;
-        const bool root_single_iteration = root_terminal || root_known_draw || root_no_allowed;
+        bool root_no_allowed = fallback == MOVE_NONE && actual_has_legal;
+        bool root_single_iteration = root_terminal || root_known_draw || root_no_allowed;
         // Одиночный легальный корневой ход (с учётом searchmoves): не тратим
         // бюджет времени на итеративное углубление, но всё равно считаем
         // честную оценку depth 1 (включая мат/терминал и quiescence), а не
         // выдуманный cp 0. Терминальные корни (0 ходов) и известные ничейные
         // корни с одним ходом идут тем же путём с одной итерацией.
-        const bool single_root_move = root_moves.count == 1;
+        bool single_root_move = root_moves.count == 1;
+        if (tb_active_ && !root_terminal && !root_known_draw && !root_no_allowed) {
+            setup_root_tablebase();
+            if (root_tb_active_) {
+                const Move chosen = first_tb_root_move();
+                if (chosen == MOVE_NONE) {
+                    root_tb_active_ = false;
+                    root_tb_filter_.clear();
+                    root_tb_best_ = MOVE_NONE;
+                } else {
+                    root_tb_best_ = chosen;
+                }
+            }
+            if (!root_tb_filter_.empty()) {
+                root_moves = first_legal_moves();
+                fallback = root_moves.first;
+                root_no_allowed = fallback == MOVE_NONE && actual_has_legal;
+                root_single_iteration = root_terminal || root_known_draw || root_no_allowed;
+                single_root_move = root_moves.count == 1;
+            }
+        }
         if (root_single_iteration || single_root_move) {
             max_depth = std::min(max_depth, 1);
         }
@@ -308,6 +362,9 @@ class Searcher {
                 if (root_copy.is_legal(result.best)) {
                     iter_pv.push_back(result.best);
                 }
+            }
+            if (tb_active_) {
+                extend_tb_pv(iter_pv, result.best);
             }
             last_pv_ = iter_pv;
             if (on_info_) {
@@ -514,12 +571,404 @@ class Searcher {
         return (pos_.pieces(c) & ~pos_.pieces(c, KING) & ~pos_.pieces(c, PAWN)) != 0;
     }
 
-    bool root_move_allowed(Move m) const {
+    bool searchmove_allowed(Move m) const {
         if (limits_.searchmoves.empty()) {
             return true;
         }
         return std::find(limits_.searchmoves.begin(), limits_.searchmoves.end(), m) !=
                limits_.searchmoves.end();
+    }
+
+    bool root_move_allowed(Move m) const {
+        if (!searchmove_allowed(m)) {
+            return false;
+        }
+        if (!root_tb_filter_.empty()) {
+            return std::find(root_tb_filter_.begin(), root_tb_filter_.end(), m) !=
+                   root_tb_filter_.end();
+        }
+        return true;
+    }
+
+    struct TbMoveEval {
+        Move move = MOVE_NONE;
+        int category = 0; // -1 поражение, 0 ничья, +1 победа для сделавшей ход стороны
+        int dtz = 0;
+        bool has_dtz = false;
+    };
+
+    bool tb_node_applicable(int depth) const {
+        if (!tb_active_ || tb_ == nullptr) {
+            return false;
+        }
+        if (depth < tb_config_.probe_depth) {
+            return false;
+        }
+        if (popcount(pos_.occupied()) > tb_config_.probe_limit) {
+            return false;
+        }
+        if (pos_.castling_rights() != 0) {
+            return false;
+        }
+        if (pos_.ep_square() != NO_SQUARE && pos_.ep_is_capturable()) {
+            return false;
+        }
+        return true;
+    }
+
+    // Исход позиции с точки зрения стороны хода с учётом 50-ходового правила:
+    // -1/0/+1. При Syzygy50MoveRule=true и rule50>0 для безусловных ±2
+    // требуется подтверждение по DTZ (r+dtz<=99), иначе проба откладывается
+    // (возврат false — безопасный fallback без ложной win-оценки).
+    bool probe_tb_outcome_raw(Position& p, int& raw_wdl, int& outcome) const {
+        raw_wdl = 0;
+        outcome = 0;
+        if (tb_ == nullptr) {
+            return false;
+        }
+        int raw = 0;
+        if (!tb_->probe_wdl(p, raw)) {
+            return false;
+        }
+        raw_wdl = raw;
+        int classified = 0;
+        if (classify_syzygy_wdl(raw, p.rule50(), tb_config_.fifty_move_rule, 0, false,
+                                classified)) {
+            outcome = classified;
+            return true;
+        }
+        int dtz = 0;
+        if (!tb_->probe_dtz(p, dtz)) {
+            return false;
+        }
+        if (!classify_syzygy_wdl(raw, p.rule50(), tb_config_.fifty_move_rule, dtz, true,
+                                 classified)) {
+            return false;
+        }
+        outcome = classified;
+        return true;
+    }
+
+    bool evaluate_tb_move(Position& pos, Move m, TbMoveEval& ev) const {
+        if (tb_ == nullptr || m == MOVE_NONE) {
+            return false;
+        }
+        ev = TbMoveEval{};
+        ev.move = m;
+        pos.make_move(m);
+        if (pos.is_attacked(pos.king_square(~pos.side_to_move()), pos.occupied(),
+                            pos.side_to_move())) {
+            pos.unmake_move(m);
+            return false;
+        }
+        const bool child_has_move = has_legal_move_in(pos);
+        if (!child_has_move) {
+            const bool child_mated = pos.in_check();
+            ev.category = child_mated ? 1 : 0;
+            ev.dtz = child_mated ? 1 : 0;
+            ev.has_dtz = true;
+            pos.unmake_move(m);
+            return true;
+        }
+        if (pos.rule50() >= 100) {
+            ev.category = 0;
+            ev.dtz = 0;
+            ev.has_dtz = true;
+            pos.unmake_move(m);
+            return true;
+        }
+        int raw_child = 0;
+        int child_outcome = 0;
+        if (!probe_tb_outcome_raw(pos, raw_child, child_outcome)) {
+            pos.unmake_move(m);
+            return false;
+        }
+        ev.category = -child_outcome;
+        if (pos.rule50() == 0) {
+            ev.dtz = tb_dtz_before_zeroing(-raw_child);
+            ev.has_dtz = true;
+        } else {
+            int child_dtz = 0;
+            if (tb_->probe_dtz(pos, child_dtz)) {
+                const int d = -child_dtz;
+                ev.dtz = d > 0 ? d + 1 : (d < 0 ? d - 1 : 0);
+                ev.has_dtz = true;
+            }
+        }
+        pos.unmake_move(m);
+        return true;
+    }
+
+    void setup_root_tablebase() {
+        root_tb_active_ = false;
+        root_tb_filter_.clear();
+        root_tb_best_ = MOVE_NONE;
+        root_tb_score_ = 0;
+        if (!tb_active_ || tb_ == nullptr) {
+            return;
+        }
+        if (popcount(pos_.occupied()) > tb_config_.probe_limit) {
+            return;
+        }
+        if (pos_.castling_rights() != 0) {
+            return;
+        }
+        if (pos_.ep_square() != NO_SQUARE && pos_.ep_is_capturable()) {
+            return;
+        }
+        int raw_root = 0;
+        int root_outcome = 0;
+        if (!probe_tb_outcome_raw(pos_, raw_root, root_outcome)) {
+            return;
+        }
+        std::vector<Move> moves;
+        {
+            MoveList list;
+            generate_pseudo_legal(pos_, list);
+            for (int i = 0; i < list.size; ++i) {
+                const Move m = list.moves[i];
+                if (!searchmove_allowed(m)) {
+                    continue;
+                }
+                pos_.make_move(m);
+                const bool legal = mover_king_safe();
+                pos_.unmake_move(m);
+                if (legal) {
+                    moves.push_back(m);
+                }
+            }
+        }
+        if (moves.empty()) {
+            return;
+        }
+        std::vector<TbMoveEval> evals;
+        evals.reserve(moves.size());
+        bool all_dtz = true;
+        for (const Move m : moves) {
+            TbMoveEval ev;
+            if (!evaluate_tb_move(pos_, m, ev)) {
+                return;
+            }
+            if (!ev.has_dtz) {
+                all_dtz = false;
+            }
+            evals.push_back(ev);
+        }
+        int best_cat = evals[0].category;
+        for (const TbMoveEval& ev : evals) {
+            best_cat = std::max(best_cat, ev.category);
+        }
+        if (best_cat != root_outcome) {
+            return;
+        }
+        std::vector<Move> filtered;
+        if (all_dtz) {
+            if (best_cat > 0) {
+                int best = std::numeric_limits<int>::max();
+                for (const TbMoveEval& ev : evals) {
+                    if (ev.category == best_cat && ev.dtz > 0) {
+                        best = std::min(best, ev.dtz);
+                    }
+                }
+                if (best != std::numeric_limits<int>::max()) {
+                    for (const TbMoveEval& ev : evals) {
+                        if (ev.category == best_cat && ev.dtz == best) {
+                            filtered.push_back(ev.move);
+                        }
+                    }
+                }
+            } else if (best_cat < 0) {
+                int best = -1;
+                for (const TbMoveEval& ev : evals) {
+                    if (ev.category == best_cat) {
+                        best = std::max(best, std::abs(ev.dtz));
+                    }
+                }
+                for (const TbMoveEval& ev : evals) {
+                    if (ev.category == best_cat && std::abs(ev.dtz) == best) {
+                        filtered.push_back(ev.move);
+                    }
+                }
+            } else {
+                int best = std::numeric_limits<int>::max();
+                for (const TbMoveEval& ev : evals) {
+                    if (ev.category == best_cat) {
+                        best = std::min(best, std::abs(ev.dtz));
+                    }
+                }
+                for (const TbMoveEval& ev : evals) {
+                    if (ev.category == best_cat && std::abs(ev.dtz) == best) {
+                        filtered.push_back(ev.move);
+                    }
+                }
+            }
+        } else {
+            for (const TbMoveEval& ev : evals) {
+                if (ev.category == best_cat) {
+                    filtered.push_back(ev.move);
+                }
+            }
+        }
+        if (filtered.empty()) {
+            return;
+        }
+        root_tb_filter_ = filtered;
+        root_tb_best_ = filtered.front();
+        root_tb_score_ = best_cat > 0 ? kTbWin : (best_cat < 0 ? -kTbWin : 0);
+        root_tb_active_ = true;
+    }
+
+    Move first_tb_root_move() {
+        MoveList list;
+        generate_pseudo_legal(pos_, list);
+        for (int i = 0; i < list.size; ++i) {
+            const Move m = list.moves[i];
+            if (!root_move_allowed(m)) {
+                continue;
+            }
+            pos_.make_move(m);
+            const bool legal = mover_king_safe();
+            pos_.unmake_move(m);
+            if (legal) {
+                return m;
+            }
+        }
+        return MOVE_NONE;
+    }
+
+    bool choose_tb_pv_move(Position& p, Move& best_out) const {
+        best_out = MOVE_NONE;
+        if (tb_ == nullptr || tb_config_.probe_limit <= 0) {
+            return false;
+        }
+        if (p.rule50() >= 100 || p.castling_rights() != 0) {
+            return false;
+        }
+        if (popcount(p.occupied()) > tb_config_.probe_limit) {
+            return false;
+        }
+        if (p.ep_square() != NO_SQUARE && p.ep_is_capturable()) {
+            return false;
+        }
+        MoveList list;
+        generate_pseudo_legal(p, list);
+        std::vector<TbMoveEval> evals;
+        evals.reserve(static_cast<std::size_t>(list.size));
+        for (int i = 0; i < list.size; ++i) {
+            const Move m = list.moves[i];
+            p.make_move(m);
+            const bool legal =
+                !p.is_attacked(p.king_square(~p.side_to_move()), p.occupied(), p.side_to_move());
+            p.unmake_move(m);
+            if (!legal) {
+                continue;
+            }
+            TbMoveEval ev;
+            if (!evaluate_tb_move(p, m, ev)) {
+                return false;
+            }
+            evals.push_back(ev);
+        }
+        if (evals.empty()) {
+            return false;
+        }
+        int best_cat = evals[0].category;
+        for (const TbMoveEval& ev : evals) {
+            best_cat = std::max(best_cat, ev.category);
+        }
+        bool all_dtz = true;
+        for (const TbMoveEval& ev : evals) {
+            if (ev.category == best_cat && !ev.has_dtz) {
+                all_dtz = false;
+            }
+        }
+        int best_metric = std::numeric_limits<int>::max();
+        if (best_cat > 0) {
+            best_metric = std::numeric_limits<int>::max();
+            if (all_dtz) {
+                for (const TbMoveEval& ev : evals) {
+                    if (ev.category == best_cat && ev.dtz > 0) {
+                        best_metric = std::min(best_metric, ev.dtz);
+                    }
+                }
+            }
+        } else if (best_cat < 0) {
+            best_metric = -1;
+            if (all_dtz) {
+                for (const TbMoveEval& ev : evals) {
+                    if (ev.category == best_cat) {
+                        best_metric = std::max(best_metric, std::abs(ev.dtz));
+                    }
+                }
+            }
+        } else {
+            best_metric = std::numeric_limits<int>::max();
+            if (all_dtz) {
+                for (const TbMoveEval& ev : evals) {
+                    if (ev.category == best_cat) {
+                        best_metric = std::min(best_metric, std::abs(ev.dtz));
+                    }
+                }
+            }
+        }
+        for (const TbMoveEval& ev : evals) {
+            if (ev.category != best_cat) {
+                continue;
+            }
+            if (all_dtz) {
+                const int metric = best_cat > 0
+                                       ? (ev.dtz > 0 ? ev.dtz : std::numeric_limits<int>::max())
+                                   : best_cat < 0 ? std::abs(ev.dtz)
+                                                  : std::abs(ev.dtz);
+                if (metric != best_metric) {
+                    continue;
+                }
+            }
+            best_out = ev.move;
+            return true;
+        }
+        return false;
+    }
+
+    void extend_tb_pv(std::vector<Move>& pv, Move best) {
+        if (!tb_active_ || tb_ == nullptr) {
+            return;
+        }
+        if (pv.empty() || best == MOVE_NONE || pv[0] != best) {
+            return;
+        }
+        Position p = pos_;
+        std::vector<Key> seen;
+        seen.reserve(static_cast<std::size_t>(kTbPvMaxPlies + 1));
+        seen.push_back(p.key());
+        for (const Move m : pv) {
+            if (m == MOVE_NONE || !p.is_legal(m)) {
+                return;
+            }
+            p.make_move(m);
+            seen.push_back(p.key());
+        }
+        while (static_cast<int>(pv.size()) < kTbPvMaxPlies) {
+            if (p.rule50() >= 100 || p.castling_rights() != 0) {
+                break;
+            }
+            Move next = MOVE_NONE;
+            if (!choose_tb_pv_move(p, next) || next == MOVE_NONE) {
+                break;
+            }
+            if (!p.is_legal(next)) {
+                break;
+            }
+            p.make_move(next);
+            const Key child_key = p.key();
+            p.unmake_move(next);
+            if (std::find(seen.begin(), seen.end(), child_key) != seen.end()) {
+                break;
+            }
+            pv.push_back(next);
+            p.make_move(next);
+            seen.push_back(child_key);
+        }
     }
 
     // Первый легальный корневой ход и счётчик легальных ходов с
@@ -777,6 +1226,12 @@ class Searcher {
             return draw_value;
         }
 
+        if (ply == 0 && root_tb_active_) {
+            pv_length_[0] = 1;
+            pv_table_[0][0] = root_tb_best_;
+            return root_tb_score_;
+        }
+
         const bool in_check = pos_.in_check();
         bool horizon_evasion = false;
         if (depth <= 0) {
@@ -811,6 +1266,21 @@ class Searcher {
             }
             if (tt_entry->flag == TT_UPPER && tt_score <= alpha) {
                 return tt_score;
+            }
+        }
+
+        // Syzygy TB: после терминальных/draw/TT-проверок и до эвристик-
+        // отсечений (RFP/razoring/NMP/futility/LMP/SEE), чтобы не отсечь
+        // TB-win/loss. Мат/пат проверяются до пробы и сохраняют матовую
+        // оценку; в TT TB-cutoff не пишется.
+        if (ply > 0 && tb_node_applicable(depth)) {
+            if (!has_legal_move()) {
+                return in_check ? -MATE + ply : 0;
+            }
+            int tb_raw = 0;
+            int tb_outcome = 0;
+            if (probe_tb_outcome_raw(pos_, tb_raw, tb_outcome)) {
+                return tb_outcome > 0 ? kTbWin - ply : (tb_outcome < 0 ? -kTbWin + ply : 0);
             }
         }
 
@@ -1176,7 +1646,10 @@ class Searcher {
         // Корневая запись при searchmoves хранит оценку подмножества ходов;
         // на не-корневом узле (ply > 0, где TT-cutoff и работает) она
         // загрязнила бы TT. Поддерево (ply > 0) сохранять можно.
-        if (!rep_dependent && !lmp_pruned && !(ply == 0 && !limits_.searchmoves.empty())) {
+        const bool tb_score_band =
+            std::abs(best) >= kTbWin - MAX_PLY && std::abs(best) <= kTbWin + MAX_PLY;
+        if (!rep_dependent && !lmp_pruned && !(ply == 0 && !limits_.searchmoves.empty()) &&
+            (!tb_active_ || !tb_score_band)) {
             const int flag =
                 best <= original_alpha ? TT_UPPER : (best >= beta ? TT_LOWER : TT_EXACT);
             const int store_eval = static_eval_ready ? static_eval_value : NO_EVAL;
@@ -1208,6 +1681,13 @@ class Searcher {
 
     Position pos_;
     SearchLimits limits_;
+    SearchTablebaseConfig tb_config_{};
+    const SyzygyTablebase* tb_ = nullptr;
+    bool tb_active_ = false;
+    bool root_tb_active_ = false;
+    int root_tb_score_ = 0;
+    Move root_tb_best_ = MOVE_NONE;
+    std::vector<Move> root_tb_filter_;
     const std::atomic<bool>& external_stop_;
     TranspositionTable& tt_;
     const SearchInfoCallback& on_info_;
@@ -1245,11 +1725,11 @@ class Searcher {
 SearchResult search(Position pos, const SearchLimits& limits, const std::atomic<bool>& stop,
                     TranspositionTable& tt, const SearchInfoCallback& on_info,
                     const SearchElapsedCallback& elapsed_ms_fn, SearchState* state,
-                    const std::atomic<bool>* ponderhit) {
+                    const std::atomic<bool>* ponderhit, const SearchTablebaseConfig* tablebase) {
     SearchState local_state;
     SearchState& heuristics = state != nullptr ? *state : local_state;
     Searcher searcher(std::move(pos), limits, stop, tt, on_info, elapsed_ms_fn, heuristics,
-                      ponderhit);
+                      ponderhit, tablebase);
     return searcher.run();
 }
 

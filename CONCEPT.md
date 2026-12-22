@@ -119,6 +119,8 @@ score = objective + clamp(L * complexity * opp_pressure - M * complexity * own_p
 
 Practicality — внутренний флаг без UCI-опции. Сеть времени не видит. Время живёт только здесь и в time management. Риск — утечка времени в признаки. Часы запрещены во входах обеих сетей.
 
+Syzygy (P3.1 #38): опциональные WDL/DTZ таблицы (`SyzygyPath`, `SyzygyProbeDepth` 1..100, `Syzygy50MoveRule`, `SyzygyProbeLimit` 0..7); своя минимальная реализация формата в `src/syzygy.{h,cpp}` без внешних зависимостей. Без `SyzygyPath`/таблиц/лимита поведение поиска прежнее. В negamax TB-проба после терминальных/draw/TT-проверок и до прунингов даёт exact-оценку `±(20000 - ply)`/`0` (`kTbWin=20000`, UCI `cp`, не `mate`), в TT не пишется; условия: фигур `<= limit`, нет castling rights/e.p., `depth >= probe_depth`. На корне до ID — WDL/DTZ-проба и фильтрация ходов (win — минимальный DTZ, loss — максимальный `|DTZ|`, draw — минимальный `|DTZ|`; при отсутствии DTZ — по категории; иначе fallback без пустого списка), с учётом `searchmoves`, и расширение PV по TB-оптимальной линии до 20 полуходов. `Syzygy50MoveRule=true`: `±1` — ничья, `±2` при `rule50>0` подтверждаются DTZ (`rule50+|dtz|<=99` win/loss, `>=101` draw, граница 100 — fallback); `false`: `±1/±2` по знаку WDL. Рокировка не пробуется, en passant в probe-API точен; в поиске e.p.-узлы пропускаются. Фикстуры — маленькие реальные WDL/DTZ в `tests/fixtures/syzygy/`; сверка с python-chess оракулом на случайных позициях и захардкоженные unit-тесты.
+
 ---
 
 ## 7. Контроли

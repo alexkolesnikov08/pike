@@ -7,7 +7,9 @@
 #include "position.h"
 #include "search.h"
 #include "see.h"
+#include "syzygy.h"
 #include "tt.h"
+#include "uci.h"
 #include "zobrist.h"
 
 #include <algorithm>
@@ -16,6 +18,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -5032,6 +5036,454 @@ void test_move_parsing() {
     }
 }
 
+bool pv_is_legal_and_unique(const Position& start, const std::vector<Move>& pv,
+                            Move expected_best) {
+    if (pv.empty() || pv[0] != expected_best) {
+        return false;
+    }
+    Position pos = start;
+    std::vector<Key> keys;
+    keys.push_back(pos.key());
+    for (const Move m : pv) {
+        if (m == MOVE_NONE || !pos.is_legal(m)) {
+            return false;
+        }
+        pos.make_move(m);
+        const Key k = pos.key();
+        if (std::find(keys.begin(), keys.end(), k) != keys.end()) {
+            return false;
+        }
+        keys.push_back(k);
+    }
+    return true;
+}
+
+SearchResult search_with_tb(const char* fen, int depth, const SyzygyTablebase* tb, int probe_depth,
+                            int probe_limit, bool fifty_rule, SearchInfo* last_info = nullptr,
+                            const std::vector<Move>& searchmoves = {}) {
+    Position pos;
+    CHECK(pos.set(fen));
+    TranspositionTable tt(4);
+    SearchLimits limits;
+    limits.depth = depth;
+    limits.searchmoves = searchmoves;
+    SearchTablebaseConfig cfg;
+    cfg.tb = tb;
+    cfg.probe_depth = probe_depth;
+    cfg.probe_limit = probe_limit;
+    cfg.fifty_move_rule = fifty_rule;
+    std::atomic<bool> stop{false};
+    SearchInfo info_copy;
+    const auto on_info = [&](const SearchInfo& info) { info_copy = info; };
+    const SearchResult result = search(pos, limits, stop, tt, on_info, {}, nullptr, nullptr,
+                                       tb != nullptr ? &cfg : nullptr);
+    if (last_info != nullptr) {
+        *last_info = info_copy;
+    }
+    return result;
+}
+
+void test_syzygy_probe() {
+    const std::string fixture_dir = PIKE_TEST_FIXTURE_DIR;
+    SyzygyTablebase tb;
+    CHECK(tb.empty());
+    CHECK(tb.wdl_table_count() == 0);
+    CHECK(tb.dtz_table_count() == 0);
+    const SyzygyTablebase::LoadStats stats = tb.load(fixture_dir);
+    CHECK(stats.wdl == 7);
+    CHECK(stats.dtz == 7);
+    CHECK(stats.skipped == 0);
+    CHECK(!tb.empty());
+    CHECK(tb.wdl_table_count() == 7);
+    CHECK(tb.dtz_table_count() == 7);
+
+    struct ProbeCase {
+        const char* fen;
+        int wdl;
+        int dtz;
+    };
+    const ProbeCase cases[] = {
+        {"4k3/8/8/8/8/8/8/4KQ2 w - - 0 1", 2, 15},   {"4k3/8/8/8/8/8/8/4KQ2 b - - 0 1", -2, -18},
+        {"4k2q/8/8/8/8/8/8/4K3 w - - 0 1", -2, -16}, {"4k2q/8/8/8/8/8/8/4K3 b - - 0 1", 2, 13},
+        {"4k3/8/8/8/8/8/8/4KR2 w - - 0 1", 2, 27},   {"4k3/8/8/8/8/8/8/4KR2 b - - 0 1", -2, -28},
+        {"4k3/8/8/8/8/8/8/4KB2 w - - 0 1", 0, 0},    {"4k3/8/8/8/8/8/8/4KN2 b - - 0 1", 0, 0},
+        {"8/8/8/8/8/2k5/2q5/2K5 w - - 0 1", -2, -1}, {"4k3/8/8/8/8/8/4P3/4K3 w - - 0 1", 2, 9},
+        {"4k3/8/8/8/8/8/4P3/4K3 b - - 0 1", 0, 0},   {"8/4P3/8/8/8/8/8/4K2k w - - 0 1", 2, 1},
+        {"8/4P3/8/8/8/8/8/4K2k b - - 0 1", -2, -2},  {"8/8/8/8/8/4k3/4p3/4K3 w - - 0 1", 0, 0},
+        {"4k3/8/8/8/8/5n2/8/4K3 w - - 0 1", 0, 0},   {"4k3/8/8/8/2n5/8/8/4K2N b - - 0 1", 0, 0},
+        {"4k3/8/8/8/8/8/1B6/4K2b w - - 0 1", 0, 0},  {"4k3/8/8/8/8/8/1n6/4K2N w - - 0 1", 0, 0},
+        {"8/8/8/8/8/2k5/4n3/2K3N1 w - - 0 1", 0, 0},
+    };
+    for (const ProbeCase& c : cases) {
+        Position pos;
+        CHECK(pos.set(c.fen));
+        const std::string fen_before = pos.fen();
+        const Key key_before = pos.key();
+        int wdl = 99;
+        CHECK(tb.probe_wdl(pos, wdl));
+        CHECK(wdl == c.wdl);
+        CHECK(pos.fen() == fen_before);
+        CHECK(pos.key() == key_before);
+        int dtz = 99;
+        CHECK(tb.probe_dtz(pos, dtz));
+        CHECK(dtz == c.dtz);
+        CHECK(pos.fen() == fen_before);
+        CHECK(pos.key() == key_before);
+    }
+
+    // Пустой путь и несуществующий каталог: таблиц нет, без падений.
+    {
+        SyzygyTablebase empty_tb;
+        SyzygyTablebase::LoadStats s = empty_tb.load("");
+        CHECK(s.wdl == 0 && s.dtz == 0 && s.skipped == 0);
+        CHECK(empty_tb.empty());
+        s = empty_tb.load("/definitely/does/not/exist/pike-syzygy");
+        CHECK(s.wdl == 0 && s.dtz == 0 && empty_tb.empty());
+        Position pos;
+        CHECK(pos.set("4k3/8/8/8/8/8/8/4KQ2 w - - 0 1"));
+        int wdl = 99;
+        int dtz = 99;
+        CHECK(!empty_tb.probe_wdl(pos, wdl));
+        CHECK(!empty_tb.probe_dtz(pos, dtz));
+        CHECK(pos.fen() == "4k3/8/8/8/8/8/8/4KQ2 w - - 0 1");
+    }
+
+    // Несколько каталогов через ':'.
+    {
+        SyzygyTablebase multi_tb;
+        const std::string paths = fixture_dir + ":/definitely/missing/dir";
+        const SyzygyTablebase::LoadStats s = multi_tb.load(paths);
+        CHECK(s.wdl == 7 && s.dtz == 7);
+    }
+
+    // Битые/чужие файлы пропускаются.
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path tmp = fs::temp_directory_path(ec) / "pike_syzygy_test_bad_fixtures";
+        fs::remove_all(tmp, ec);
+        fs::create_directories(tmp, ec);
+        {
+            std::ofstream out(tmp / "BADvK.rtbw", std::ios::binary);
+            const std::string junk(80, 'x');
+            out.write(junk.data(), static_cast<std::streamsize>(junk.size()));
+        }
+        {
+            std::ofstream out(tmp / "KQvK.rtbw", std::ios::binary);
+            out.write("short", 5);
+        }
+        {
+            std::ofstream out(tmp / "notes.txt");
+            out << "ignore";
+        }
+        {
+            // Валидный по magic файл, но с испорченным телом: проба не падает.
+            std::ifstream in(fixture_dir + "/KQvK.rtbw", std::ios::binary);
+            std::string bytes((std::istreambuf_iterator<char>(in)),
+                              std::istreambuf_iterator<char>());
+            for (std::size_t i = 16; i < bytes.size(); ++i) {
+                bytes[i] = static_cast<char>(0);
+            }
+            std::ofstream out(tmp / "KQvK_corrupt.rtbw", std::ios::binary);
+            out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        }
+        SyzygyTablebase bad_tb;
+        const SyzygyTablebase::LoadStats s = bad_tb.load(tmp.string());
+        CHECK(s.wdl == 0 && s.dtz == 0);
+        CHECK(s.skipped >= 3);
+        CHECK(bad_tb.empty());
+
+        // Файл с верной сигнатурой/размером, но испорченным телом: загрузка
+        // заголовка проходит, проба безопасно возвращает false без падения.
+        const fs::path body_dir = tmp / "body";
+        fs::create_directories(body_dir, ec);
+        {
+            std::ifstream in(fixture_dir + "/KQvK.rtbw", std::ios::binary);
+            std::string bytes((std::istreambuf_iterator<char>(in)),
+                              std::istreambuf_iterator<char>());
+            for (std::size_t i = 16; i < bytes.size(); ++i) {
+                bytes[i] = static_cast<char>(0);
+            }
+            std::ofstream out(body_dir / "KQvK.rtbw", std::ios::binary);
+            out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        }
+        SyzygyTablebase body_tb;
+        const SyzygyTablebase::LoadStats body_stats = body_tb.load(body_dir.string());
+        CHECK(body_stats.wdl == 1 && body_stats.dtz == 0);
+        {
+            Position pos;
+            CHECK(pos.set("4k3/8/8/8/8/8/8/4KQ2 b - - 0 1"));
+            int wdl = 99;
+            int dtz = 99;
+            CHECK(!body_tb.probe_wdl(pos, wdl));
+            CHECK(!body_tb.probe_dtz(pos, dtz));
+            CHECK(pos.fen() == "4k3/8/8/8/8/8/8/4KQ2 b - - 0 1");
+        }
+        fs::remove_all(tmp, ec);
+    }
+
+    // Рокировка не поддерживается таблицами: проба отклоняется.
+    {
+        Position pos;
+        CHECK(pos.set("4k3/8/8/8/8/8/8/4K2R w K - 0 1"));
+        int wdl = 99;
+        int dtz = 99;
+        CHECK(!tb.probe_wdl(pos, wdl));
+        CHECK(!tb.probe_dtz(pos, dtz));
+    }
+    // En passant не даёт неверного результата: при отсутствии нужной
+    // таблицы (KPvKP) проба недоступна, позиция не меняется.
+    {
+        Position pos;
+        CHECK(pos.set("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1"));
+        const std::string before = pos.fen();
+        int wdl = 99;
+        int dtz = 99;
+        CHECK(!tb.probe_wdl(pos, wdl));
+        CHECK(!tb.probe_dtz(pos, dtz));
+        CHECK(pos.fen() == before);
+    }
+
+    // Классификация WDL ±1/±2 с 50-ходовым правилом.
+    int out = 99;
+    CHECK(classify_syzygy_wdl(2, 0, true, 0, false, out) && out == 1);
+    CHECK(classify_syzygy_wdl(-2, 0, true, 0, false, out) && out == -1);
+    CHECK(classify_syzygy_wdl(1, 0, true, 0, false, out) && out == 0);
+    CHECK(classify_syzygy_wdl(-1, 0, true, 0, false, out) && out == 0);
+    CHECK(classify_syzygy_wdl(1, 50, true, 0, false, out) && out == 0);
+    CHECK(classify_syzygy_wdl(-1, 50, true, 0, false, out) && out == 0);
+    CHECK(classify_syzygy_wdl(1, 0, false, 0, false, out) && out == 1);
+    CHECK(classify_syzygy_wdl(-1, 0, false, 0, false, out) && out == -1);
+    CHECK(classify_syzygy_wdl(2, 50, false, 0, false, out) && out == 1);
+    CHECK(classify_syzygy_wdl(-2, 50, false, 0, false, out) && out == -1);
+    CHECK(classify_syzygy_wdl(2, 50, true, 10, true, out) && out == 1);
+    CHECK(classify_syzygy_wdl(-2, 50, true, -10, true, out) && out == -1);
+    CHECK(classify_syzygy_wdl(2, 90, true, 15, true, out) && out == 0);
+    CHECK(classify_syzygy_wdl(-2, 90, true, -15, true, out) && out == 0);
+    CHECK(!classify_syzygy_wdl(2, 50, true, 0, false, out));
+    CHECK(!classify_syzygy_wdl(2, 50, true, 10, false, out));
+    CHECK(!classify_syzygy_wdl(2, 90, true, 10, true, out));
+    CHECK(!classify_syzygy_wdl(-2, 90, true, -10, true, out));
+    CHECK(!classify_syzygy_wdl(2, 50, true, -10, true, out));
+}
+
+void test_syzygy_search() {
+    const std::string fixture_dir = PIKE_TEST_FIXTURE_DIR;
+    SyzygyTablebase tb;
+    const SyzygyTablebase::LoadStats stats = tb.load(fixture_dir);
+    CHECK(stats.wdl == 7 && stats.dtz == 7);
+
+    // Без TB (nullptr / пустая таблица) результаты прежние, бит-в-бит.
+    {
+        Position pos;
+        CHECK(pos.set("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"));
+        TranspositionTable tt1(4);
+        TranspositionTable tt2(4);
+        TranspositionTable tt3(4);
+        SearchLimits limits;
+        limits.depth = 4;
+        std::atomic<bool> stop{false};
+        SearchInfo info1;
+        SearchInfo info2;
+        SearchInfo info3;
+        const SearchResult r1 =
+            search(pos, limits, stop, tt1, [&](const SearchInfo& i) { info1 = i; });
+        SearchTablebaseConfig null_cfg;
+        const SearchResult r2 = search(
+            pos, limits, stop, tt2, [&](const SearchInfo& i) { info2 = i; }, {}, nullptr, nullptr,
+            &null_cfg);
+        SyzygyTablebase empty_tb;
+        SearchTablebaseConfig empty_cfg;
+        empty_cfg.tb = &empty_tb;
+        const SearchResult r3 = search(
+            pos, limits, stop, tt3, [&](const SearchInfo& i) { info3 = i; }, {}, nullptr, nullptr,
+            &empty_cfg);
+        CHECK(r1.nodes == r2.nodes && r1.nodes == r3.nodes);
+        CHECK(r1.score == r2.score && r1.score == r3.score);
+        CHECK(r1.best == r2.best && r1.best == r3.best);
+        CHECK(info1.pv == info2.pv && info1.pv == info3.pv);
+    }
+
+    // KQvK победа: TB-оценка, лучший ход по DTZ, PV расширен и легален.
+    {
+        const char* fen = "4k3/8/8/8/8/8/8/4KQ2 w - - 0 1";
+        SearchInfo info;
+        const SearchResult res = search_with_tb(fen, 4, &tb, 1, 7, true, &info);
+        CHECK(res.score == kTbWin);
+        Position expect_pos;
+        CHECK(expect_pos.set(fen));
+        CHECK(res.best == expect_pos.move_from_uci("f1f6"));
+        CHECK(info.pv.size() > 1);
+        CHECK(info.pv.size() <= 20);
+        Position pos;
+        CHECK(pos.set(fen));
+        CHECK(pv_is_legal_and_unique(pos, info.pv, res.best));
+        int raw = 0;
+        CHECK(tb.probe_wdl(pos, raw) && raw == 2);
+        // Без TB оценка не TB-победа (ловим мутант «выключить пробу»).
+        const SearchResult no_tb = search_with_tb(fen, 4, nullptr, 1, 7, true);
+        CHECK(no_tb.score != kTbWin && std::abs(no_tb.score) < kTbWin - 1000);
+    }
+
+    // KQvK поражение (чёрные): отрицательная TB-оценка и легальный PV.
+    {
+        const char* fen = "4k3/8/8/8/8/8/8/4KQ2 b - - 0 1";
+        SearchInfo info;
+        const SearchResult res = search_with_tb(fen, 4, &tb, 1, 7, true, &info);
+        CHECK(res.score == -kTbWin);
+        CHECK(res.best != MOVE_NONE);
+        Position pos;
+        CHECK(pos.set(fen));
+        CHECK(pv_is_legal_and_unique(pos, info.pv, res.best));
+        CHECK(info.pv.size() > 1);
+    }
+
+    // Цветовая ориентация: чёрный ферзь (KvKQ) — для стороны хода проигрыш.
+    {
+        const char* fen = "4k2q/8/8/8/8/8/8/4K3 w - - 0 1";
+        SearchInfo info;
+        const SearchResult res = search_with_tb(fen, 4, &tb, 1, 7, true, &info);
+        CHECK(res.score == -kTbWin);
+        Position pos;
+        CHECK(pos.set(fen));
+        CHECK(pv_is_legal_and_unique(pos, info.pv, res.best));
+    }
+
+    // Ничьи KBvK/KNvK (известная ничья движка) и KBvKB/KNvKN (TB-ничья).
+    for (const char* fen :
+         {"4k3/8/8/8/8/8/8/4KB2 w - - 0 1", "4k3/8/8/8/8/8/8/4KN2 w - - 0 1",
+          "4k3/8/8/8/8/8/1B6/4K2b w - - 0 1", "4k3/8/8/8/8/8/1n6/4K2N w - - 0 1"}) {
+        SearchInfo info;
+        const SearchResult res = search_with_tb(fen, 4, &tb, 1, 7, true, &info);
+        CHECK(res.score == 0);
+        Position pos;
+        CHECK(pos.set(fen));
+        CHECK(pv_is_legal_and_unique(pos, info.pv, res.best));
+        CHECK(info.pv.size() > 1);
+    }
+
+    // TB-ничья без недостаточного материала: чёрный король бьёт ферзя.
+    {
+        const char* fen = "8/8/8/8/8/8/2k5/K1Q5 b - - 0 1";
+        SearchInfo info;
+        const SearchResult res = search_with_tb(fen, 4, &tb, 1, 7, true, &info);
+        CHECK(res.score == 0);
+        Position pos;
+        CHECK(pos.set(fen));
+        CHECK(pv_is_legal_and_unique(pos, info.pv, res.best));
+    }
+
+    // Фильтрация корня: ход-пат отсекается, выбирается оптимальный по DTZ.
+    {
+        const char* fen = "8/8/6K1/8/3Q4/8/8/7k w - - 0 1";
+        SearchInfo info;
+        const SearchResult res = search_with_tb(fen, 4, &tb, 1, 7, true, &info);
+        CHECK(res.score == kTbWin);
+        Position pos;
+        CHECK(pos.set(fen));
+        CHECK(res.best == pos.move_from_uci("d4b2"));
+        CHECK(res.best != pos.move_from_uci("d4f2"));
+        CHECK(pv_is_legal_and_unique(pos, info.pv, res.best));
+    }
+
+    // Терминальные корни: мат/пат до пробы, не TB-оценка.
+    {
+        const char* mate_fen = "8/8/8/8/8/2k5/2q5/2K5 w - - 0 1";
+        const SearchResult mate_res = search_with_tb(mate_fen, 3, &tb, 1, 7, true);
+        CHECK(mate_res.best == MOVE_NONE);
+        CHECK(mate_res.score == -31000);
+        const char* stale_fen = "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1";
+        SearchInfo stale_info;
+        const SearchResult stale_res = search_with_tb(stale_fen, 3, &tb, 1, 7, true, &stale_info);
+        CHECK(stale_res.best == MOVE_NONE);
+        CHECK(stale_res.score == 0);
+        CHECK(stale_info.pv.empty());
+    }
+
+    // 50-ходовое правило: при rule50=90 и Syzygy50MoveRule=true победа
+    // превращается в ничью, при false — остаётся победой.
+    {
+        const char* fen = "4k3/8/8/8/8/8/8/4KQ2 w - - 90 1";
+        Position pos;
+        CHECK(pos.set(fen));
+        int raw = 0;
+        CHECK(tb.probe_wdl(pos, raw) && raw == 2);
+        const SearchResult with_rule = search_with_tb(fen, 4, &tb, 1, 7, true);
+        CHECK(with_rule.score == 0);
+        const SearchResult without_rule = search_with_tb(fen, 4, &tb, 1, 7, false);
+        CHECK(without_rule.score == kTbWin);
+    }
+
+    // SyzygyProbeLimit: 0 отключает; root limit=2 отключает; для TB в
+    // дочернем узле 4-фигурный корень KQvKP (нет таблицы) -> после взятия
+    // KQvK: limit=3 включает, limit=2 выключает.
+    {
+        const char* kqk = "4k3/8/8/8/8/8/8/4KQ2 w - - 0 1";
+        CHECK(search_with_tb(kqk, 4, &tb, 1, 0, true).score != kTbWin);
+        CHECK(search_with_tb(kqk, 4, &tb, 1, 2, true).score != kTbWin);
+        SearchTablebaseConfig disabled_cfg;
+        disabled_cfg.tb = &tb;
+        disabled_cfg.probe_limit = 0;
+        Position pos;
+        CHECK(pos.set(kqk));
+        TranspositionTable tt(4);
+        SearchLimits limits;
+        limits.depth = 4;
+        std::atomic<bool> stop{false};
+        const SearchResult disabled =
+            search(pos, limits, stop, tt, {}, {}, nullptr, nullptr, &disabled_cfg);
+        CHECK(disabled.score != kTbWin);
+    }
+    {
+        const char* fen = "7k/3p4/8/8/Q7/8/8/K7 w - - 0 1";
+        Position pos;
+        CHECK(pos.set(fen));
+        const SearchResult limit3 = search_with_tb(fen, 2, &tb, 1, 3, true);
+        CHECK(std::abs(limit3.score) >= kTbWin - 10);
+        CHECK(limit3.best == pos.move_from_uci("a4d7"));
+        const SearchResult limit2 = search_with_tb(fen, 2, &tb, 1, 2, true);
+        CHECK(std::abs(limit2.score) < kTbWin - 1000);
+        const SearchResult depth2 = search_with_tb(fen, 2, &tb, 2, 3, true);
+        CHECK(std::abs(depth2.score) < kTbWin - 1000);
+        const SearchResult depth3 = search_with_tb(fen, 3, &tb, 2, 3, true);
+        CHECK(std::abs(depth3.score) >= kTbWin - 10);
+    }
+
+    // searchmoves + TB: ограничение корневых ходов сохраняется.
+    {
+        const char* fen = "4k3/8/8/8/8/8/8/4KQ2 w - - 0 1";
+        Position pos;
+        CHECK(pos.set(fen));
+        const Move only = pos.move_from_uci("e1d1");
+        std::vector<Move> moves{only};
+        SearchInfo info;
+        const SearchResult res = search_with_tb(fen, 4, &tb, 1, 7, true, &info, moves);
+        CHECK(res.score == kTbWin);
+        CHECK(res.best == only);
+        CHECK(pv_is_legal_and_unique(pos, info.pv, res.best));
+    }
+}
+
+void test_uci_fuzz_syzygy() {
+    UCI uci(1);
+    uci.fuzz_input("uci\n"
+                   "isready\n"
+                   "setoption name SyzygyPath value /no/such path/with spaces:/other\n"
+                   "setoption name SyzygyPath\n"
+                   "setoption name SyzygyPath value\n"
+                   "setoption name SyzygyProbeDepth value 0\n"
+                   "setoption name SyzygyProbeDepth value 1\n"
+                   "setoption name SyzygyProbeDepth value 101\n"
+                   "setoption name Syzygy50MoveRule value maybe\n"
+                   "setoption name Syzygy50MoveRule value false\n"
+                   "setoption name SyzygyProbeLimit value 8\n"
+                   "setoption name SyzygyProbeLimit value 0\n"
+                   "setoption name SyzygyProbeLimit value 7\n"
+                   "ucinewgame\n"
+                   "quit\n");
+    CHECK(true);
+}
+
 void test_ponder_search() {
     // 1. Во время pondering (ponderhit=false) наш soft/hard/movetime не
     // ограничивают поиск: идут все глубины до depth-лимита, даже если
@@ -5406,6 +5858,9 @@ int main(int argc, char** argv) {
         test_search_lmp();
         test_search_iir();
         test_search_history_persistence();
+        test_syzygy_probe();
+        test_syzygy_search();
+        test_uci_fuzz_syzygy();
         test_ponder_search();
         run_perft_cases(kQuickPerft, sizeof(kQuickPerft) / sizeof(kQuickPerft[0]));
         run_perft_cases(kFullPerft, sizeof(kFullPerft) / sizeof(kFullPerft[0]));
@@ -5438,6 +5893,9 @@ int main(int argc, char** argv) {
         test_search_lmp();
         test_search_iir();
         test_search_history_persistence();
+        test_syzygy_probe();
+        test_syzygy_search();
+        test_uci_fuzz_syzygy();
         test_ponder_search();
         run_perft_cases(kQuickPerft, sizeof(kQuickPerft) / sizeof(kQuickPerft[0]));
     }

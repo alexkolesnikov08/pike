@@ -91,12 +91,12 @@ python3 tools/tactics.py run --engine-cmd ./build/pike --engine-name PikeNew \
 printf 'uci\nisready\nposition startpos\ngo movetime 100\nquit\n' | ./build/pike
 ```
 
-Команды: `uci`, `isready`, `position [startpos|fen ...] [moves ...]`, `go`, `stop`, `ponderhit`, `quit`, `perft N` (глубина 1..6), `d`, `bench`, `setoption name Hash value N` (1..512 МБ, по умолчанию 32), `ucinewgame`. Полная спецификация — [`docs/UCI.md`](docs/UCI.md); семантика поиска и времени — [`CONCEPT.md`](CONCEPT.md) §6.
+Команды: `uci`, `isready`, `position [startpos|fen ...] [moves ...]`, `go`, `stop`, `ponderhit`, `quit`, `perft N` (глубина 1..6), `d`, `bench`, `setoption name Hash value N` (1..512 МБ, по умолчанию 32), `setoption name Move Overhead`, `Ponder`, `SyzygyPath`, `SyzygyProbeDepth`, `Syzygy50MoveRule`, `SyzygyProbeLimit`, `ucinewgame`. Полная спецификация — [`docs/UCI.md`](docs/UCI.md); семантика поиска и времени — [`CONCEPT.md`](CONCEPT.md) §6.
 
 ## Структура
 
 - `src/` — ядро и UCI.
-- `tests/` — unit/perft, дымовой UCI-тест и тесты измерительного протокола.
+- `tests/` — unit/perft, дымовой UCI-тест, тесты измерительного протокола и маленькие Syzygy-фикстуры (`tests/fixtures/syzygy/`).
 - `docs/` — UCI-спецификация (`docs/UCI.md`), история ревью (`docs/review-log.md`) и research-записки (`docs/research/`).
 - `training/` — правила и спецификация ML-экспериментов (P4+), отдельный Python-проект; сейчас только документы.
 - `tools/referee.py` — судья случайных партий.

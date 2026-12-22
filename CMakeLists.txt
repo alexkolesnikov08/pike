@@ -23,6 +23,7 @@ add_library(pike_core STATIC
     src/position.cpp
     src/movegen.cpp
     src/perft.cpp
+    src/syzygy.cpp
     src/eval.cpp
     src/see.cpp
     src/movepicker.cpp
@@ -91,8 +92,10 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
-    add_executable(pike_tests tests/test_main.cpp)
+    add_executable(pike_tests tests/test_main.cpp src/uci.cpp)
     target_link_libraries(pike_tests PRIVATE pike_core)
+    target_compile_definitions(pike_tests PRIVATE
+        PIKE_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/syzygy")
     add_test(NAME unit COMMAND pike_tests)
     add_test(NAME perft_quick COMMAND pike_tests --quick)
     add_test(NAME perft_full COMMAND pike_tests --full)

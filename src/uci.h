@@ -3,6 +3,7 @@
 
 #include "position.h"
 #include "search.h"
+#include "syzygy.h"
 #include "tt.h"
 
 #include <atomic>
@@ -103,6 +104,12 @@ class UCI {
     // UCI-опция Ponder (check, default false): GUI включает pondering.
     // Значение сохраняется через ucinewgame; на поиск/вывод ponder не влияет.
     bool ponder_option_ = false;
+    // Syzygy: загруженные таблицы и опции; ucinewgame их не сбрасывает.
+    SyzygyTablebase syzygy_;
+    std::string syzygy_path_;
+    int syzygy_probe_depth_ = 1;
+    int syzygy_probe_limit_ = 7;
+    bool syzygy_50_move_rule_ = true;
 };
 
 } // namespace pike

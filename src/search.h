@@ -12,6 +12,19 @@
 
 namespace pike {
 
+class SyzygyTablebase;
+
+// Оценка TB-победы/поражения: заметно ниже матовой области (MATE=31000),
+// чтобы |score| не попадал в матовые проверки и UCI печатал cp, а не mate.
+constexpr int kTbWin = 20000;
+
+struct SearchTablebaseConfig {
+    const SyzygyTablebase* tb = nullptr;
+    int probe_depth = 1;
+    int probe_limit = 7;
+    bool fifty_move_rule = true;
+};
+
 // Явный предел глубины итераций поиска: глубина 50000/INT_MAX из UCI
 // зажимается сюда — переполнение ++depth и неограниченные итерации
 // невозможны (кап <= 128, history/depth*depth считаются в 64 битах).
@@ -311,6 +324,7 @@ class SearchState {
 SearchResult search(Position pos, const SearchLimits& limits, const std::atomic<bool>& stop,
                     TranspositionTable& tt, const SearchInfoCallback& on_info = {},
                     const SearchElapsedCallback& elapsed_ms_fn = {}, SearchState* state = nullptr,
-                    const std::atomic<bool>* ponderhit = nullptr);
+                    const std::atomic<bool>* ponderhit = nullptr,
+                    const SearchTablebaseConfig* tablebase = nullptr);
 
 } // namespace pike

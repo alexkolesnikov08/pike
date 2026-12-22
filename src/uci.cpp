@@ -12,6 +12,7 @@
 #include <exception>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -85,6 +86,10 @@ void UCI::cmd_uci() {
     send("option name Hash type spin default 32 min 1 max 512");
     send("option name Move Overhead type spin default 30 min 0 max 5000");
     send("option name Ponder type check default false");
+    send("option name SyzygyPath type string default <empty>");
+    send("option name SyzygyProbeDepth type spin default 1 min 1 max 100");
+    send("option name Syzygy50MoveRule type check default true");
+    send("option name SyzygyProbeLimit type spin default 7 min 0 max 7");
     send("uciok");
 }
 
@@ -94,11 +99,11 @@ void UCI::cmd_setoption(std::istringstream& is) {
         return;
     }
     std::string name;
-    std::string value;
     std::string part;
+    bool found_value = false;
     while (is >> part) {
         if (lower_ascii(part) == "value") {
-            is >> value;
+            found_value = true;
             break;
         }
         if (!name.empty()) {
@@ -107,8 +112,49 @@ void UCI::cmd_setoption(std::istringstream& is) {
         name += part;
     }
     const std::string lower_name = lower_ascii(name);
-    if (lower_name != "hash" && lower_name != "move overhead" && lower_name != "ponder") {
+    if (lower_name == "syzygypath") {
+        if (!found_value) {
+            send("info string invalid SyzygyPath value");
+            return;
+        }
+        std::string value;
+        std::getline(is, value);
+        std::size_t start = 0;
+        while (start < value.size() && (value[start] == ' ' || value[start] == '\t')) {
+            ++start;
+        }
+        std::size_t end = value.size();
+        while (end > start &&
+               (value[end - 1] == ' ' || value[end - 1] == '\t' || value[end - 1] == '\r')) {
+            --end;
+        }
+        value = value.substr(start, end - start);
+        if (fuzz_mode_) {
+            return;
+        }
+        std::unique_ptr<SyzygyTablebase> fresh;
+        SyzygyTablebase::LoadStats stats;
+        try {
+            fresh = std::make_unique<SyzygyTablebase>();
+            stats = fresh->load(value);
+        } catch (const std::exception&) {
+            send("info string Syzygy load failed");
+            return;
+        }
+        stop_search(false);
+        syzygy_ = std::move(*fresh);
+        syzygy_path_ = value;
+        std::ostringstream out;
+        out << "info string Syzygy tables loaded: " << stats.wdl << " WDL, " << stats.dtz << " DTZ";
+        if (stats.skipped > 0) {
+            out << " (skipped " << stats.skipped << ")";
+        }
+        send(out.str());
         return;
+    }
+    std::string value;
+    if (found_value) {
+        is >> value;
     }
     if (lower_name == "ponder") {
         const std::string lower_value = lower_ascii(value);
@@ -137,6 +183,48 @@ void UCI::cmd_setoption(std::istringstream& is) {
         move_overhead_ms_ = static_cast<int>(parsed);
         return;
     }
+    if (lower_name == "syzygyprobedepth") {
+        long long parsed = 0;
+        if (!parse_int64_strict(value, parsed) || parsed < 1 || parsed > 100) {
+            send("info string invalid SyzygyProbeDepth value");
+            return;
+        }
+        if (fuzz_mode_) {
+            return;
+        }
+        stop_search(false);
+        syzygy_probe_depth_ = static_cast<int>(parsed);
+        return;
+    }
+    if (lower_name == "syzygy50moverule") {
+        const std::string lower_value = lower_ascii(value);
+        if (lower_value != "true" && lower_value != "false") {
+            send("info string invalid Syzygy50MoveRule value");
+            return;
+        }
+        if (fuzz_mode_) {
+            return;
+        }
+        stop_search(false);
+        syzygy_50_move_rule_ = lower_value == "true";
+        return;
+    }
+    if (lower_name == "syzygyprobelimit") {
+        long long parsed = 0;
+        if (!parse_int64_strict(value, parsed) || parsed < 0 || parsed > 7) {
+            send("info string invalid SyzygyProbeLimit value");
+            return;
+        }
+        if (fuzz_mode_) {
+            return;
+        }
+        stop_search(false);
+        syzygy_probe_limit_ = static_cast<int>(parsed);
+        return;
+    }
+    if (lower_name != "hash") {
+        return;
+    }
     int mb = 0;
     const auto result = std::from_chars(value.data(), value.data() + value.size(), mb);
     if (value.empty() || result.ec != std::errc{} || result.ptr != value.data() + value.size() ||
@@ -159,7 +247,6 @@ void UCI::cmd_setoption(std::istringstream& is) {
         send("info string Hash resize failed");
     }
 }
-
 void UCI::cmd_display() {
     std::ostringstream out;
     for (int rank = RANK_8; rank >= RANK_1; --rank) {
@@ -337,8 +424,17 @@ void UCI::start_search(const Limits& limits) {
     }
     const bool wait_before_search = limits.ponder && !ponder_prediction;
     const int move_overhead_ms = move_overhead_ms_;
+    SearchTablebaseConfig tb_config;
+    bool tb_active = false;
+    if (!syzygy_.empty() && syzygy_probe_limit_ > 0) {
+        tb_config.tb = &syzygy_;
+        tb_config.probe_depth = syzygy_probe_depth_;
+        tb_config.probe_limit = syzygy_probe_limit_;
+        tb_config.fifty_move_rule = syzygy_50_move_rule_;
+        tb_active = true;
+    }
     search_thread_ = std::thread([this, search_pos, limits, move_overhead_ms, wait_before_search,
-                                  ponder_prediction]() {
+                                  ponder_prediction, tb_config, tb_active]() {
         SearchLimits search_limits;
         search_limits.depth = limits.depth;
         search_limits.nodes = limits.nodes;
@@ -405,8 +501,9 @@ void UCI::start_search(const Limits& limits) {
         }
 
         const std::atomic<bool>* ponder_hit_ptr = ponder_prediction ? &ponderhit_ : nullptr;
-        const SearchResult result = search(search_pos, search_limits, stop_, tt_, on_info, {},
-                                           &search_state_, ponder_hit_ptr);
+        const SearchResult result =
+            search(search_pos, search_limits, stop_, tt_, on_info, {}, &search_state_,
+                   ponder_hit_ptr, tb_active ? &tb_config : nullptr);
 
         // Настоящий pondering: поиск мог завершиться по depth/nodes (или
         // быть остановлен) до ponderhit — bestmove не печатаем, пока GUI не
