@@ -79,6 +79,29 @@ int lmr_reduction(int depth, int legal);
 // ply < 2*root_depth (глубина текущей итерации). Чистая функция.
 bool check_extension_allowed(int depth, int ply, int root_depth) noexcept;
 
+// Internal iterative reductions (IIR): на не-PV узлах вне шаха без TT-хода
+// при достаточной глубине уменьшаем глубину на 1, чтобы поиск записал
+// TT-ход для сортировки на следующей итерации. Порог kIirMinDepth = 4
+// консервативный: при меньшей глубине редукция на 1 слишком заметно режет
+// горизонт, а дерево и так невелико. В корне и PV-узлах IIR не нужен
+// (нужна полная PV-глубина), в шахе ответы обязательны, вблизи 50-ходовой
+// ничьей (rule50 >= 90, как у RFP/razoring/LMP) редукция выключена.
+// При наличии TT-хода сортировка уже есть — редукция не применяется.
+constexpr int kIirMinDepth = 4;
+constexpr int kIirReduction = 1;
+constexpr int kIirRule50Limit = 90;
+
+// Условия применимости IIR: не-PV, не корень (ply > 0), не шах, глубина
+// >= kIirMinDepth, rule50 < kIirRule50Limit и у узла нет TT-хода.
+// Чистая функция.
+bool iir_applicable(int depth, int ply, bool pv_node, bool in_check, int rule50,
+                    bool has_tt_move) noexcept;
+
+// Глубина узла после IIR: depth - kIirReduction при применимости, иначе
+// исходная глубина. Чистая функция (ровно одна редукция на входе в узел).
+int iir_depth(int depth, int ply, bool pv_node, bool in_check, int rule50,
+              bool has_tt_move) noexcept;
+
 // Reverse futility pruning (RFP): базовые консервативные коэффициенты.
 // Порог растёт линейно с глубиной (margin * depth), глубже kRfpMaxDepth
 // отсечение не применяется; вблизи 50-ходовой ничьей (rule50 >= 90, как у

@@ -1062,6 +1062,58 @@ void test_lmp() {
     CHECK(lmp_prune(INT_MAX, 1, 1, false, false, 0, true, false));
 }
 
+void test_iir() {
+    // Применимость IIR: базовый случай — не-PV, не корень, не шах,
+    // глубина >= kIirMinDepth, rule50 < kIirRule50Limit, нет TT-хода.
+    CHECK(iir_applicable(kIirMinDepth, 1, false, false, 0, false));
+    CHECK(iir_applicable(kIirMinDepth + 1, 127, false, false, 50, false));
+    CHECK(iir_applicable(64, 1, false, false, 0, false));
+    CHECK(iir_applicable(INT_MAX, 1, false, false, 0, false));
+
+    // PV-узел: IIR запрещён при любых прочих подходящих условиях.
+    CHECK(!iir_applicable(kIirMinDepth, 1, true, false, 0, false));
+    CHECK(!iir_applicable(16, 32, true, false, 20, false));
+    // Корень (ply == 0) и отрицательный ply.
+    CHECK(!iir_applicable(kIirMinDepth, 0, false, false, 0, false));
+    CHECK(!iir_applicable(kIirMinDepth, -1, false, false, 0, false));
+    // Шах: IIR не применяется.
+    CHECK(!iir_applicable(kIirMinDepth, 1, false, true, 0, false));
+    CHECK(!iir_applicable(16, 10, false, true, 20, false));
+    // Наличие TT-хода: редукция не нужна.
+    CHECK(!iir_applicable(kIirMinDepth, 1, false, false, 0, true));
+    CHECK(!iir_applicable(16, 10, false, false, 20, true));
+
+    // Глубина: 3 и ниже (включая отрицательные/INT_MIN) — без редукции.
+    CHECK(!iir_applicable(kIirMinDepth - 1, 1, false, false, 0, false));
+    CHECK(!iir_applicable(0, 1, false, false, 0, false));
+    CHECK(!iir_applicable(-1, 1, false, false, 0, false));
+    CHECK(!iir_applicable(INT_MIN, 1, false, false, 0, false));
+
+    // Гард 50-ходового правила: 89 ещё можно, 90/100/INT_MAX — нельзя.
+    CHECK(iir_applicable(kIirMinDepth, 1, false, false, kIirRule50Limit - 1, false));
+    CHECK(!iir_applicable(kIirMinDepth, 1, false, false, kIirRule50Limit, false));
+    CHECK(!iir_applicable(kIirMinDepth, 1, false, false, 100, false));
+    CHECK(!iir_applicable(kIirMinDepth, 1, false, false, INT_MAX, false));
+
+    // Редукция ровно на 1 при применимости; иначе глубина не меняется.
+    CHECK(kIirReduction == 1);
+    CHECK(iir_depth(kIirMinDepth, 1, false, false, 0, false) == kIirMinDepth - 1);
+    CHECK(iir_depth(10, 1, false, false, 0, false) == 9);
+    CHECK(iir_depth(INT_MAX, 1, false, false, 0, false) == INT_MAX - 1);
+    CHECK(iir_depth(kIirMinDepth - 1, 1, false, false, 0, false) == kIirMinDepth - 1);
+    CHECK(iir_depth(INT_MIN, 1, false, false, 0, false) == INT_MIN);
+    CHECK(iir_depth(10, 0, false, false, 0, false) == 10);               // корень
+    CHECK(iir_depth(10, 1, true, false, 0, false) == 10);                // PV
+    CHECK(iir_depth(10, 1, false, true, 0, false) == 10);                // шах
+    CHECK(iir_depth(10, 1, false, false, 0, true) == 10);                // есть TT-ход
+    CHECK(iir_depth(10, 1, false, false, kIirRule50Limit, false) == 10); // rule50
+    // Ровно одна редукция: повторное применение не доходит до 0/минуса
+    // на минимальной глубине (важно для отсутствия двойного уменьшения).
+    CHECK(iir_depth(kIirMinDepth, 1, false, false, 0, false) == 3);
+    CHECK(!iir_applicable(iir_depth(kIirMinDepth, 1, false, false, 0, false), 1, false, false, 0,
+                          false));
+}
+
 void test_see() {
     Position pos;
 
@@ -2658,8 +2710,8 @@ void test_search() {
     // На depth 6 stale-узел после null даёт ложный cutoff за 1 узел, и
     // корректный перебор единственного хода тоже за 1 узел, поэтому depth 6
     // не различает. На depth 8 с работающими SEE-сортировкой, SEE-отсечениями,
-    // RFP, razoring и LMP корректно nodes=180435 (TT 1 МБ; +1 узел из-за
-    // отключения LMP на futility-узлах), мутант
+    // RFP, razoring, LMP и IIR корректно nodes=17680 (TT 1 МБ; IIR уменьшает
+    // узлы с 180435), мутант
     // opponent_has_move=true даёт другое число узлов. score/best на этом FEN
     // совпадают даже на depth 12, дискриминатор только nodes.
     {
@@ -2674,14 +2726,14 @@ void test_search() {
         CHECK(nmp_stale_res.depth == 8);
         CHECK(nmp_stale_res.best == nmp_stale.move_from_uci("b7b1"));
         CHECK(nmp_stale_res.score == 0);
-        CHECK(nmp_stale_res.nodes == 180435);
+        CHECK(nmp_stale_res.nodes == 17680);
     }
 
     // Регрессия запрета второго null подряд: на этой позиции на глубине 8
     // узел сразу после null-хода дважды удовлетворяет условиям NMP
     // (depth>=3, не шах, static eval >= beta, непешечный материал), но
-    // allow_null=false. На staged-порядке, с RFP и razoring корректно
-    // score == 6, best == c1d2, nodes == 30647; мутант allow_null=false -> true
+    // allow_null=false. На staged-порядке, с RFP, razoring и IIR корректно
+    // score == 2, best == c1d2, nodes == 23845; мутант allow_null=false -> true
     // меняет score/best/nodes (до RFP было score == 7, nodes == 35979).
     {
         Position dn_pos;
@@ -2692,9 +2744,9 @@ void test_search() {
         std::atomic<bool> dn_stop{false};
         const SearchResult dn_res = search(dn_pos, dn_limits, dn_stop, tt_dn);
         CHECK(dn_res.depth == 8);
-        CHECK(dn_res.score == 6);
+        CHECK(dn_res.score == 2);
         CHECK(dn_res.best == dn_pos.move_from_uci("c1d2"));
-        CHECK(dn_res.nodes == 30647);
+        CHECK(dn_res.nodes == 23845);
         CHECK(dn_res.best != MOVE_NONE && dn_pos.is_legal(dn_res.best));
     }
 
@@ -2916,8 +2968,8 @@ void test_search() {
         // обратимыми циклами ладья/король: позиция в истории встречается
         // дважды+, и тихий futility-ход на глубине 1 в неё проверяем.
         // На depth 6 ветка гарда недостижима, поэтому глубина 6 ничего не
-        // различает; на depth 7 на текущем порядке ходов, SEE, RFP и
-        // razoring и LMP корректно: score=480, best=g1h1, nodes=2316. После
+        // различает; на depth 7 на текущем порядке ходов, SEE, RFP,
+        // razoring, LMP и IIR корректно: score=480, best=g1h1, nodes=2246. После
         // включения RFP мутант без этого гарда здесь даёт те же значения
         // (эффект маскируется RFP), точные значения сохранены как регрессия
         // поиска.
@@ -2937,7 +2989,7 @@ void test_search() {
         CHECK(rep_res.depth == 7);
         CHECK(rep_res.score == 480);
         CHECK(rep_res.best == rep_pos.move_from_uci("g1h1"));
-        CHECK(rep_res.nodes == 2316);
+        CHECK(rep_res.nodes == 2246);
         CHECK(rep_res.best != MOVE_NONE && rep_pos.is_legal(rep_res.best));
     }
 
@@ -2970,8 +3022,8 @@ void test_search() {
     }
 
     // Дискриминирующая регрессия aspiration: на этой позиции поиск с окном
-    // ±25 на глубине >= 5 на текущем порядке ходов, SEE, RFP, razoring и LMP даёт
-    // staged score=76/nodes=2831; при отключённом aspiration мутант даёт
+    // ±25 на глубине >= 5 на текущем порядке ходов, SEE, RFP, razoring, LMP и IIR
+    // даёт staged score=76/nodes=2768; при отключённом aspiration мутант даёт
     // другие nodes/score. Стартовая позиция из блока выше такого различия не
     // даёт.
     {
@@ -2984,12 +3036,12 @@ void test_search() {
         const SearchResult asp2_res = search(asp2_pos, asp2_limits, asp2_stop, tt_asp2);
         CHECK(asp2_res.depth == 6);
         CHECK(asp2_res.score == 76);
-        CHECK(asp2_res.nodes == 2831);
+        CHECK(asp2_res.nodes == 2768);
     }
 
     // Дискриминирующая регрессия aspiration fail-high: на этой позиции
     // на глубине 8 поиск выходит за search_beta и после re-search с RFP,
-    // razoring и LMP получает score=143/best=d7e5/nodes=26393. Мутант, оставляющий
+    // razoring, LMP и IIR получает score=143/best=d7e5/nodes=20112. Мутант, оставляющий
     // только fail-low ветку, даёт score=142/nodes=11905 (best == d7e5
     // совпадает), то есть ловится по score и nodes.
     {
@@ -3002,7 +3054,7 @@ void test_search() {
         const SearchResult asp_fh_res = search(asp_fh_pos, asp_fh_limits, asp_fh_stop, tt_asp_fh);
         CHECK(asp_fh_res.depth == 8);
         CHECK(asp_fh_res.score == 143);
-        CHECK(asp_fh_res.nodes == 26393);
+        CHECK(asp_fh_res.nodes == 20112);
         CHECK(asp_fh_res.best == asp_fh_pos.move_from_uci("d7e5"));
         CHECK(asp_fh_res.best != MOVE_NONE && asp_fh_pos.is_legal(asp_fh_res.best));
     }
@@ -3178,8 +3230,8 @@ void test_search_razoring() {
     }
 
     // Гард шаха: в шахе razoring запрещён. На depth 5 правильно
-    // score=0/best=b7b1/nodes=3955; мутант без in_check-гарда даёт nodes=4118
-    // (score/best совпадают) — ловится по nodes.
+    // score=0/best=b7b1/nodes=2888; мутант без in_check-гарда даёт другое
+    // число узлов (score/best совпадают) — ловится по nodes.
     {
         Position pos;
         CHECK(pos.set("2B4k/1q6/4Q1K1/8/8/8/8/8 b - - 0 1"));
@@ -3191,7 +3243,7 @@ void test_search_razoring() {
         CHECK(res.depth == 5);
         CHECK(res.score == 0);
         CHECK(res.best == pos.move_from_uci("b7b1"));
-        CHECK(res.nodes == 3955);
+        CHECK(res.nodes == 2888);
         CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
     }
 
@@ -3435,6 +3487,100 @@ void test_search_lmp() {
         const SearchResult res = search(fifty, limits, stop, tt);
         CHECK(res.score == 0);
         CHECK(res.best != MOVE_NONE && fifty.is_legal(res.best));
+    }
+}
+
+void test_search_iir() {
+    // Интеграция IIR: на глубине 6 в не-PV узлах без TT-хода редукция
+    // реально срабатывает и меняет результат поиска: корректно
+    // score=10/best=e2a6/nodes=40584. При отключённом IIR мутант даёт
+    // score=-8/best=d5e6/nodes=44002 — ловится по score/best/nodes.
+    {
+        Position pos;
+        CHECK(pos.set("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"));
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 6;
+        std::atomic<bool> stop{false};
+        const SearchResult res = search(pos, limits, stop, tt);
+        CHECK(res.depth == 6);
+        CHECK(res.score == 10);
+        CHECK(res.best == pos.move_from_uci("e2a6"));
+        CHECK(res.nodes == 40584);
+        CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
+    }
+
+    // Гард PV: на не-PV узлах редукция разрешена, на PV — нет. На этой
+    // позиции depth 6 корректно score=623/nodes=3061; мутант без pv_node-
+    // гарда даёт score=618/nodes=3095 (и ловится также по score).
+    {
+        Position pos;
+        CHECK(pos.set("8/8/4k3/8/8/4K3/8/R7 w - - 0 1"));
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 6;
+        std::atomic<bool> stop{false};
+        const SearchResult res = search(pos, limits, stop, tt);
+        CHECK(res.depth == 6);
+        CHECK(res.score == 623);
+        CHECK(res.best == pos.move_from_uci("a1a8"));
+        CHECK(res.nodes == 3061);
+        CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
+    }
+
+    // Гард шаха: в шахе IIR не применяется. На depth 7 в этой позиции
+    // корректно score=0/best=b7b1/nodes=9202; мутант без in_check-гарда
+    // даёт nodes=8736 (score/best совпадают).
+    {
+        Position pos;
+        CHECK(pos.set("2B4k/1q6/4Q1K1/8/8/8/8/8 b - - 0 1"));
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 7;
+        std::atomic<bool> stop{false};
+        const SearchResult res = search(pos, limits, stop, tt);
+        CHECK(res.depth == 7);
+        CHECK(res.score == 0);
+        CHECK(res.best == pos.move_from_uci("b7b1"));
+        CHECK(res.nodes == 9202);
+        CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
+    }
+
+    // Гард 50-ходового правила: при rule50 >= 90 IIR выключен. На depth 5
+    // с rule50=90 корректно score=619/nodes=2198; мутант без rule50-гарда
+    // даёт nodes=2054 (score/best совпадают).
+    {
+        Position pos;
+        CHECK(pos.set("8/8/4k3/8/8/4K3/8/R7 w - - 90 1"));
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 5;
+        std::atomic<bool> stop{false};
+        const SearchResult res = search(pos, limits, stop, tt);
+        CHECK(res.depth == 5);
+        CHECK(res.score == 619);
+        CHECK(res.best == pos.move_from_uci("a1a8"));
+        CHECK(res.nodes == 2198);
+        CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
+    }
+
+    // Наличие TT-хода и порог глубины: на стартовой позиции depth 5
+    // корректно nodes=760. Мутант без has_tt_move-гарда (редуцирует узлы
+    // даже с готовым TT-ходом) даёт nodes=860; мутант с порогом depth >= 3
+    // вместо 4 — nodes=743 (score/best совпадают).
+    {
+        Position pos;
+        CHECK(pos.set(START_FEN));
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 5;
+        std::atomic<bool> stop{false};
+        const SearchResult res = search(pos, limits, stop, tt);
+        CHECK(res.depth == 5);
+        CHECK(res.score == 23);
+        CHECK(res.best == pos.move_from_uci("g1f3"));
+        CHECK(res.nodes == 760);
+        CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
     }
 }
 
@@ -3692,6 +3838,7 @@ int main(int argc, char** argv) {
         test_rfp();
         test_razor();
         test_lmp();
+        test_iir();
         test_see();
         test_movepicker();
         test_known_draw_pv();
@@ -3699,6 +3846,7 @@ int main(int argc, char** argv) {
         test_search_rfp();
         test_search_razoring();
         test_search_lmp();
+        test_search_iir();
         run_perft_cases(kQuickPerft, sizeof(kQuickPerft) / sizeof(kQuickPerft[0]));
         run_perft_cases(kFullPerft, sizeof(kFullPerft) / sizeof(kFullPerft[0]));
     } else if (quick_only) {
@@ -3715,6 +3863,7 @@ int main(int argc, char** argv) {
         test_rfp();
         test_razor();
         test_lmp();
+        test_iir();
         test_see();
         test_movepicker();
         test_known_draw_pv();
@@ -3722,6 +3871,7 @@ int main(int argc, char** argv) {
         test_search_rfp();
         test_search_razoring();
         test_search_lmp();
+        test_search_iir();
         run_perft_cases(kQuickPerft, sizeof(kQuickPerft) / sizeof(kQuickPerft[0]));
     }
 

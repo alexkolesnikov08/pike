@@ -685,6 +685,16 @@ class Searcher {
             }
         }
 
+        // IIR: на не-PV узле без TT-хода при достаточной глубине уменьшаем
+        // фактическую глубину на 1 до всех эвристик/отсечений и MovePicker.
+        // Все последующие гарды (razoring/RFP/NMP/futility/LMP/SEE/LMR) и
+        // запись в TT видят уже уменьшенную глубину; ровно один раз на входе
+        // в узел. Гарды: не корень, не PV, не шах, rule50 < 90, depth >= 4,
+        // tt_move == MOVE_NONE (TT-cutoff выше уже отработал; отсутствие хода
+        // в совпавшей записи означает именно MOVE_NONE). Терминал/ничья и
+        // depth<=0 обработаны до этой точки.
+        depth = iir_depth(depth, ply, pv_node, in_check, pos_.rule50(), tt_move != MOVE_NONE);
+
         int static_eval_value = 0;
         bool static_eval_ready = false;
         const auto get_static_eval = [&]() {
@@ -1080,6 +1090,25 @@ int lmr_reduction(int depth, int legal) {
 
 bool check_extension_allowed(int depth, int ply, int root_depth) noexcept {
     return depth < 64 && static_cast<long long>(ply) < 2LL * static_cast<long long>(root_depth);
+}
+
+bool iir_applicable(int depth, int ply, bool pv_node, bool in_check, int rule50,
+                    bool has_tt_move) noexcept {
+    if (pv_node || in_check || ply <= 0 || has_tt_move) {
+        return false;
+    }
+    if (depth < kIirMinDepth) {
+        return false;
+    }
+    return rule50 < kIirRule50Limit;
+}
+
+int iir_depth(int depth, int ply, bool pv_node, bool in_check, int rule50,
+              bool has_tt_move) noexcept {
+    if (!iir_applicable(depth, ply, pv_node, in_check, rule50, has_tt_move)) {
+        return depth;
+    }
+    return depth - kIirReduction;
 }
 
 bool rfp_applicable(int depth, int ply, bool pv_node, bool in_check, int rule50,
