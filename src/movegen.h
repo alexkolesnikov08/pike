@@ -33,4 +33,13 @@ struct MoveList {
 // клетки прохода; окончательная проверка — make + is_attacked.
 void generate_pseudo_legal(const Position& pos, MoveList& list);
 
+// Тактические псевдолегальные ходы: все взятия (включая взятие на проходе) и
+// все превращения (тихие и со взятием). Относительный порядок внутри категории
+// совпадает с порядком полной генерации.
+void generate_pseudo_legal_tactical(const Position& pos, MoveList& list);
+
+// Тихие псевдолегальные ходы: всё, что не является взятием или превращением
+// (включая рокировку). Относительный порядок совпадает с полной генерацией.
+void generate_pseudo_legal_quiet(const Position& pos, MoveList& list);
+
 } // namespace pike

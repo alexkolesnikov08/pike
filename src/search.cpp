@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "eval.h"
 #include "movegen.h"
+#include "movepicker.h"
 #include "search.h"
 #include "see.h"
 #include "tt.h"
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -53,25 +53,6 @@ constexpr std::int32_t kLnQ16[257] = {
 
 using Clock = std::chrono::steady_clock;
 
-int piece_value(PieceType pt) {
-    switch (pt) {
-    case PAWN:
-        return 100;
-    case KNIGHT:
-        return 320;
-    case BISHOP:
-        return 330;
-    case ROOK:
-        return 500;
-    case QUEEN:
-        return 900;
-    case KING:
-        return 20000;
-    default:
-        return 0;
-    }
-}
-
 bool is_capture_or_promotion(const Position& pos, Move m) {
     return move_flag(m) == PROMOTION || pos.piece_on(to_sq(m)) != NO_PIECE ||
            move_flag(m) == EN_PASSANT;
@@ -90,7 +71,7 @@ class Searcher {
              TranspositionTable& tt, const SearchInfoCallback& on_info,
              const SearchElapsedCallback& elapsed_ms_fn = {})
         : pos_(std::move(pos)), limits_(limits), external_stop_(stop), tt_(tt), on_info_(on_info),
-          elapsed_fn_(elapsed_ms_fn) {
+          elapsed_fn_(elapsed_ms_fn), picker_workspaces_(static_cast<std::size_t>(MAX_PLY)) {
         constexpr long long kMaxTimeoutMs = 24LL * 60 * 60 * 1000; // сатурация 24 ч
         const auto clamp_ms = [&](long long value) {
             return value < 0 ? value : std::min(value, kMaxTimeoutMs);
@@ -527,77 +508,6 @@ class Searcher {
         return false;
     }
 
-    int move_score(Move m, Move tt_move, int ply) const {
-        if (m == tt_move) {
-            return 10'000'000;
-        }
-        const int flag = move_flag(m);
-        const Piece victim = flag == EN_PASSANT ? NO_PIECE : pos_.piece_on(to_sq(m));
-        const Piece attacker = pos_.piece_on(from_sq(m));
-        const PieceType attacker_type = attacker != NO_PIECE ? type_of(attacker) : NO_PIECE_TYPE;
-        int victim_value = 0;
-        if (flag == EN_PASSANT) {
-            victim_value = piece_value(PAWN);
-        } else if (victim != NO_PIECE) {
-            victim_value = piece_value(type_of(victim));
-        }
-        const bool is_capture = flag == EN_PASSANT || victim != NO_PIECE;
-        const int mvvlva = 100 * victim_value - piece_value(attacker_type);
-        if (flag == PROMOTION) {
-            // Взятие с превращением — тоже взятие: плохое по SEE уходит
-            // вниз, тихое превращение остаётся в верхней полосе.
-            if (is_capture && !see_ge(pos_, m, 0)) {
-                return -1'000'000 + mvvlva;
-            }
-            return 8'000'000 + 100 * piece_value(promotion_type(m)) + 100 * victim_value;
-        }
-        if (is_capture) {
-            // Хорошие взятия (SEE >= 0) — выше killers/history, плохие —
-            // ниже всех тихих ходов; внутри полосы порядок по MVV-LVA.
-            if (see_ge(pos_, m, 0)) {
-                return 2'000'000 + mvvlva;
-            }
-            return -1'000'000 + mvvlva;
-        }
-        if (m == killers_[0][ply]) {
-            return 900'000;
-        }
-        if (m == killers_[1][ply]) {
-            return 800'000;
-        }
-        return history_[int(pos_.side_to_move())][from_sq(m)][to_sq(m)];
-    }
-
-    void order_moves(MoveList& list, Move tt_move, int ply) {
-        // Детерминированный порядок: сначала move_score по убыванию, при
-        // равенстве — исходный индекс хода (порядок генерации). Это даёт
-        // одинаковые node-counts на libc++/libstdc++ и, в отличие от
-        // прежнего tie-break по значению Move (from/to), не ставит вперёд
-        // ходы с младших полей: тот tie-break стоил ~54 Elo, а порядок
-        // генерации на равных оценках дал +74 Elo к pre-review.
-        struct ScoredMove {
-            int score;
-            int index;
-            Move move;
-        };
-        std::array<ScoredMove, MoveList::kMaxMoves> scored{};
-        const std::size_t count = static_cast<std::size_t>(list.size);
-        for (std::size_t i = 0; i < count; ++i) {
-            scored[i] = {move_score(list.moves[i], tt_move, ply), static_cast<int>(i),
-                         list.moves[i]};
-        }
-        std::sort(scored.begin(), scored.begin() + static_cast<std::ptrdiff_t>(count),
-                  [](const ScoredMove& a, const ScoredMove& b) {
-                      if (a.score != b.score) {
-                          return a.score > b.score;
-                      }
-                      return a.index < b.index;
-                  });
-        for (std::size_t i = 0; i < count; ++i) {
-            list.moves[i] = scored[i].move;
-        }
-    }
-
     int qsearch(int alpha, int beta, int ply, bool& rep_dependent, bool already_counted = false) {
         rep_dependent = false;
         // Узел считается до draw/terminal/MAX_PLY-выходов, иначе корневая
@@ -648,13 +558,15 @@ class Searcher {
                 alpha = stand_pat;
             }
         }
-        MoveList list;
-        generate_pseudo_legal(pos_, list);
-        order_moves(list, MOVE_NONE, ply);
+        // Вне шаха qsearch перебирает только тактические ходы: тихие не
+        // генерируются. В шахе нужны все ответы, поэтому полный набор стадий.
+        MovePicker picker(picker_workspaces_[static_cast<std::size_t>(ply)], pos_,
+                          in_check ? MovePicker::Mode::All : MovePicker::Mode::CapturesOnly,
+                          MOVE_NONE, killers_[0][ply], killers_[1][ply],
+                          history_[int(pos_.side_to_move())]);
 
         int legal = 0;
-        for (int i = 0; i < list.size; ++i) {
-            const Move m = list.moves[i];
+        for (Move m = picker.next(); m != MOVE_NONE; m = picker.next()) {
             if (!in_check && !is_capture_or_promotion(pos_, m)) {
                 continue;
             }
@@ -834,10 +746,12 @@ class Searcher {
         const bool futility = futility_candidate && futility_base + 300 <= alpha;
         bool futility_pruned = false;
 
-        MoveList list;
-        generate_pseudo_legal(pos_, list);
-        order_moves(list, tt_move, ply);
-
+        // Ходы выдаются по стадиям: TT -> хорошие тактические -> killers ->
+        // тихие по history -> плохие взятия; внутри стадий при равных
+        // оценках сохраняется индекс генерации (детерминизм node-counts).
+        MovePicker picker(picker_workspaces_[static_cast<std::size_t>(ply)], pos_,
+                          MovePicker::Mode::All, tt_move, killers_[0][ply], killers_[1][ply],
+                          history_[int(pos_.side_to_move())]);
         const int original_alpha = alpha;
         int legal = 0;
         int best = -INF;
@@ -845,8 +759,7 @@ class Searcher {
         bool first_legal = true;
         pv_length_[ply] = ply;
 
-        for (int i = 0; i < list.size; ++i) {
-            const Move m = list.moves[i];
+        for (Move m = picker.next(); m != MOVE_NONE; m = picker.next()) {
             // searchmoves ограничивает только корень, до do_move.
             if (ply == 0 && !root_move_allowed(m)) {
                 continue;
@@ -1056,6 +969,7 @@ class Searcher {
     int history_[COLOR_NB][SQUARE_NB][SQUARE_NB]{};
     Move pv_table_[MAX_PLY][MAX_PLY]{};
     int pv_length_[MAX_PLY]{};
+    std::vector<MovePickerWorkspace> picker_workspaces_;
 };
 
 } // namespace

@@ -25,6 +25,7 @@ add_library(pike_core STATIC
     src/perft.cpp
     src/eval.cpp
     src/see.cpp
+    src/movepicker.cpp
     src/search.cpp
     src/tt.cpp
 )

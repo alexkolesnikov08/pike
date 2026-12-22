@@ -2,6 +2,7 @@
 #include "bitboard.h"
 #include "eval.h"
 #include "movegen.h"
+#include "movepicker.h"
 #include "perft.h"
 #include "position.h"
 #include "search.h"
@@ -19,6 +20,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 using namespace pike;
 
@@ -956,6 +958,240 @@ void test_see() {
     m = pos.move_from_uci("e4d3");
     CHECK(m != MOVE_NONE && pos.is_legal(m));
     CHECK(see(pos, m) == 100);
+}
+
+void test_movepicker() {
+    // Раздельная генерация тактических и тихих ходов — точное разбиение
+    // полной генерации с сохранением относительного порядка внутри категорий.
+    const char* fens[] = {
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "4k3/P6p/8/3pP3/8/8/8/4K3 w - d6 0 1",
+        "4k3/8/8/8/8/8/4r3/4K3 w - - 0 1",
+        "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",
+    };
+    for (const char* fen : fens) {
+        Position pos;
+        CHECK(pos.set(fen));
+        MoveList all;
+        MoveList tactical;
+        MoveList quiet;
+        generate_pseudo_legal(pos, all);
+        generate_pseudo_legal_tactical(pos, tactical);
+        generate_pseudo_legal_quiet(pos, quiet);
+        const auto is_tactical = [&](Move m) {
+            return move_flag(m) == PROMOTION || move_flag(m) == EN_PASSANT ||
+                   pos.piece_on(to_sq(m)) != NO_PIECE;
+        };
+        int ti = 0;
+        int qi = 0;
+        for (int i = 0; i < all.size; ++i) {
+            const Move m = all.moves[i];
+            if (is_tactical(m)) {
+                CHECK(ti < tactical.size && tactical.moves[ti] == m);
+                ++ti;
+            } else {
+                CHECK(qi < quiet.size && quiet.moves[qi] == m);
+                ++qi;
+            }
+        }
+        CHECK(ti == tactical.size);
+        CHECK(qi == quiet.size);
+        CHECK(tactical.size + quiet.size == all.size);
+    }
+
+    // Стадии MovePicker: TT -> хорошие тактические -> killers -> тихие по
+    // history -> плохие взятия. В see_order_pos Qxd5 — плохое взятие (SEE -400),
+    // g4f5/g4h5 — хорошие; при равных history сохраняется порядок генерации.
+    {
+        Position pos;
+        CHECK(pos.set("4k3/8/2p5/3r1p1p/6P1/8/8/3QK3 w - - 0 1"));
+        const Move tt = pos.move_from_uci("d1e2");
+        const Move killer1 = pos.move_from_uci("e1f1");
+        const Move killer2 = pos.move_from_uci("e1f2");
+        const Move good_f5 = pos.move_from_uci("g4f5");
+        const Move good_h5 = pos.move_from_uci("g4h5");
+        const Move bad = pos.move_from_uci("d1d5");
+        CHECK(pos.is_legal(tt) && pos.is_legal(killer1) && pos.is_legal(killer2));
+        CHECK(pos.is_legal(good_f5) && pos.is_legal(good_h5) && pos.is_legal(bad));
+        CHECK(see(pos, bad) < 0);
+        CHECK(see(pos, good_f5) >= 0 && see(pos, good_h5) >= 0);
+
+        int hist[SQUARE_NB][SQUARE_NB]{};
+        MoveList quiet_gen;
+        generate_pseudo_legal_quiet(pos, quiet_gen);
+        for (int i = 0; i < quiet_gen.size; ++i) {
+            const Move m = quiet_gen.moves[i];
+            hist[from_sq(m)][to_sq(m)] = ((i * 7) % 3) * 100;
+        }
+        hist[from_sq(tt)][to_sq(tt)] = 500'000;
+
+        MovePickerWorkspace ws;
+        MovePicker picker(ws, pos, MovePicker::Mode::All, tt, killer1, killer2, hist);
+        std::vector<Move> order;
+        for (Move m = picker.next(); m != MOVE_NONE; m = picker.next()) {
+            order.push_back(m);
+        }
+        MoveList all;
+        generate_pseudo_legal(pos, all);
+        CHECK(order.size() == static_cast<std::size_t>(all.size));
+        for (int i = 0; i < all.size; ++i) {
+            CHECK(std::count(order.begin(), order.end(), all.moves[i]) == 1);
+        }
+        CHECK(order.size() >= 6);
+        CHECK(order[0] == tt);
+        // Хорошие взятия одной стоимости — в порядке генерации (f5 раньше h5).
+        CHECK(order[1] == good_f5);
+        CHECK(order[2] == good_h5);
+        CHECK(order[3] == killer1);
+        CHECK(order[4] == killer2);
+        CHECK(order.back() == bad);
+
+        std::vector<Move> expected_quiets;
+        for (int i = 0; i < quiet_gen.size; ++i) {
+            const Move m = quiet_gen.moves[i];
+            if (m == tt || m == killer1 || m == killer2) {
+                continue;
+            }
+            expected_quiets.push_back(m);
+        }
+        // stable_sort сохраняет порядок генерации при равных оценках.
+        std::stable_sort(expected_quiets.begin(), expected_quiets.end(), [&](Move a, Move b) {
+            return hist[from_sq(a)][to_sq(a)] > hist[from_sq(b)][to_sq(b)];
+        });
+        CHECK(order.size() == 1 + 2 + 2 + expected_quiets.size() + 1);
+        for (std::size_t i = 0; i < expected_quiets.size(); ++i) {
+            CHECK(order[5 + i] == expected_quiets[i]);
+        }
+
+        // Повторный прогон детерминирован.
+        MovePickerWorkspace ws2;
+        MovePicker picker2(ws2, pos, MovePicker::Mode::All, tt, killer1, killer2, hist);
+        std::vector<Move> order2;
+        for (Move m = picker2.next(); m != MOVE_NONE; m = picker2.next()) {
+            order2.push_back(m);
+        }
+        CHECK(order == order2);
+
+        // Невалидный TT/killer не выдумывается, дубль killer выдаётся один
+        // раз, взятие в слоте killer остаётся в стадии плохих взятий.
+        const Move bogus = make_move(SQ_E1, SQ_E1);
+        {
+            MovePickerWorkspace ws_dup;
+            MovePicker dup(ws_dup, pos, MovePicker::Mode::All, tt, killer1, killer1, hist);
+            std::vector<Move> dup_order;
+            for (Move m = dup.next(); m != MOVE_NONE; m = dup.next()) {
+                dup_order.push_back(m);
+            }
+            CHECK(dup_order.size() == order.size());
+            for (int i = 0; i < all.size; ++i) {
+                CHECK(std::count(dup_order.begin(), dup_order.end(), all.moves[i]) == 1);
+            }
+            CHECK(dup_order[0] == tt);
+            CHECK(dup_order[1] == good_f5);
+            CHECK(dup_order[2] == good_h5);
+            CHECK(std::count(dup_order.begin(), dup_order.end(), killer1) == 1);
+            CHECK(std::find(dup_order.begin(), dup_order.end(), killer1) == dup_order.begin() + 3);
+            CHECK(dup_order.back() == bad);
+        }
+        {
+            MovePickerWorkspace ws_bad;
+            MovePicker with_bad(ws_bad, pos, MovePicker::Mode::All, bogus, bad, killer1, hist);
+            std::vector<Move> with_bad_order;
+            for (Move m = with_bad.next(); m != MOVE_NONE; m = with_bad.next()) {
+                with_bad_order.push_back(m);
+            }
+            CHECK(with_bad_order.size() == order.size());
+            CHECK(std::count(with_bad_order.begin(), with_bad_order.end(), bogus) == 0);
+            CHECK(std::count(with_bad_order.begin(), with_bad_order.end(), bad) == 1);
+            CHECK(with_bad_order.back() == bad);
+            CHECK(std::count(with_bad_order.begin(), with_bad_order.end(), killer1) == 1);
+            // Без TT хорошие тактические идут первыми, взятие killer1 не
+            // выдаётся как killer, а валидный killer2 — после тактических.
+            CHECK(with_bad_order[0] == good_f5);
+            CHECK(with_bad_order[1] == good_h5);
+            CHECK(with_bad_order[2] == killer1);
+        }
+        {
+            MovePickerWorkspace ws_tt_killer;
+            MovePicker with_tt_killer(ws_tt_killer, pos, MovePicker::Mode::All, tt, tt, bogus,
+                                      hist);
+            std::vector<Move> ttk_order;
+            for (Move m = with_tt_killer.next(); m != MOVE_NONE; m = with_tt_killer.next()) {
+                ttk_order.push_back(m);
+            }
+            CHECK(ttk_order.size() == order.size());
+            for (int i = 0; i < all.size; ++i) {
+                CHECK(std::count(ttk_order.begin(), ttk_order.end(), all.moves[i]) == 1);
+            }
+            CHECK(ttk_order[0] == tt);
+            CHECK(ttk_order[1] == good_f5);
+            CHECK(ttk_order[2] == good_h5);
+            // TT в слоте killer и невалидный bogus не попадают в killer-стадию.
+            CHECK(ttk_order[3] != killer1 && ttk_order[3] != killer2);
+            CHECK(std::count(ttk_order.begin(), ttk_order.end(), bogus) == 0);
+        }
+    }
+
+    // Промоушены: все четыре превращения идут в хорошей тактической стадии
+    // по стоимости фигуры (Q, R, B, N) и выше тихих ходов.
+    {
+        Position pos;
+        CHECK(pos.set("4k3/P7/8/8/8/8/8/4K3 w - - 0 1"));
+        int hist[SQUARE_NB][SQUARE_NB]{};
+        MovePickerWorkspace ws;
+        MovePicker picker(ws, pos, MovePicker::Mode::All, MOVE_NONE, MOVE_NONE, MOVE_NONE, hist);
+        std::vector<Move> order;
+        for (Move m = picker.next(); m != MOVE_NONE; m = picker.next()) {
+            order.push_back(m);
+        }
+        CHECK(order.size() >= 4);
+        CHECK(order[0] == pos.move_from_uci("a7a8q"));
+        CHECK(order[1] == pos.move_from_uci("a7a8r"));
+        CHECK(order[2] == pos.move_from_uci("a7a8b"));
+        CHECK(order[3] == pos.move_from_uci("a7a8n"));
+    }
+
+    // CapturesOnly (qsearch вне шаха) выдаёт ровно тактические ходы в том же
+    // порядке, что и полная выдача после фильтрации, и не генерирует тихие.
+    {
+        Position pos;
+        CHECK(pos.set("4k3/8/2p5/3r1p1p/6P1/8/8/3QK3 w - - 0 1"));
+        const Move killer1 = pos.move_from_uci("e1f1");
+        const Move killer2 = pos.move_from_uci("e1f2");
+        int hist[SQUARE_NB][SQUARE_NB]{};
+        for (int i = 0; i < SQUARE_NB; ++i) {
+            for (int j = 0; j < SQUARE_NB; ++j) {
+                hist[i][j] = ((i * 64 + j) % 5) * 100;
+            }
+        }
+        MovePickerWorkspace ws_all;
+        MovePicker all(ws_all, pos, MovePicker::Mode::All, MOVE_NONE, killer1, killer2, hist);
+        std::vector<Move> all_order;
+        for (Move m = all.next(); m != MOVE_NONE; m = all.next()) {
+            all_order.push_back(m);
+        }
+        std::vector<Move> expected;
+        for (Move m : all_order) {
+            if (move_flag(m) == PROMOTION || move_flag(m) == EN_PASSANT ||
+                pos.piece_on(to_sq(m)) != NO_PIECE) {
+                expected.push_back(m);
+            }
+        }
+        MovePickerWorkspace ws_cap;
+        MovePicker caps(ws_cap, pos, MovePicker::Mode::CapturesOnly, MOVE_NONE, killer1, killer2,
+                        hist);
+        std::vector<Move> cap_order;
+        for (Move m = caps.next(); m != MOVE_NONE; m = caps.next()) {
+            cap_order.push_back(m);
+        }
+        CHECK(!expected.empty());
+        CHECK(cap_order == expected);
+        for (Move m : cap_order) {
+            CHECK(move_flag(m) == PROMOTION || move_flag(m) == EN_PASSANT ||
+                  pos.piece_on(to_sq(m)) != NO_PIECE);
+        }
+    }
 }
 
 void test_known_draw_pv() {
@@ -2217,7 +2453,7 @@ void test_search() {
     // узел сразу после null-хода дважды удовлетворяет условиям NMP
     // (depth>=3, не шах, static eval >= beta, непешечный материал), но
     // allow_null=false. При мутанте allow_null=false -> true меняются nodes
-    // (корректно 51699), score == 6 совпадает.
+    // (на staged-порядке корректно score == 7, nodes == 35979).
     {
         Position dn_pos;
         CHECK(dn_pos.set("2k3r1/pp3ppp/8/8/8/8/PP3PPP/2K3R1 w - - 0 1"));
@@ -2227,8 +2463,8 @@ void test_search() {
         std::atomic<bool> dn_stop{false};
         const SearchResult dn_res = search(dn_pos, dn_limits, dn_stop, tt_dn);
         CHECK(dn_res.depth == 8);
-        CHECK(dn_res.score == 6);
-        CHECK(dn_res.nodes == 51699);
+        CHECK(dn_res.score == 7);
+        CHECK(dn_res.nodes == 35979);
     }
 
     // TT: корневая запись EXACT с корректным best/rule50, дочерние записи
@@ -2399,8 +2635,8 @@ void test_search() {
     {
         // C3: NMP-гард has_non_pawn_material. Позиция — только пешки и
         // короли (гарда нет, NMP запрещён корректно). На текущем порядке
-        // ходов корректно: score=-4/best=e1e2/nodes=6747. Мутанта ловит
-        // только nodes == 6747: score == -4 и best == e1e2 совпадают с
+        // ходов корректно: score=-4/best=e1e2/nodes=6745. Мутанта ловит
+        // только nodes == 6745: score == -4 и best == e1e2 совпадают с
         // корректными.
         Position pawn_pos;
         CHECK(pawn_pos.set("4k3/pppp4/8/8/8/8/PPPP4/4K3 w - - 0 1"));
@@ -2412,7 +2648,7 @@ void test_search() {
         CHECK(pawn_res.depth == 7);
         CHECK(pawn_res.score == -4);
         CHECK(pawn_res.best == pawn_pos.move_from_uci("e1e2"));
-        CHECK(pawn_res.nodes == 6747);
+        CHECK(pawn_res.nodes == 6745);
         CHECK(pawn_res.best != MOVE_NONE && pawn_pos.is_legal(pawn_res.best));
     }
     {
@@ -2500,8 +2736,8 @@ void test_search() {
     }
 
     // Дискриминирующая регрессия aspiration: на этой позиции поиск с окном
-    // ±25 на глубине >= 5 на текущем порядке ходов и SEE даёт
-    // score=42/nodes=6072; при отключённом aspiration мутант даёт другие
+    // ±25 на глубине >= 5 на текущем порядке ходов и SEE даёт staged
+    // score=42/nodes=6021; при отключённом aspiration мутант даёт другие
     // nodes/score. Стартовая позиция из блока выше такого различия не даёт.
     {
         Position asp2_pos;
@@ -2513,14 +2749,14 @@ void test_search() {
         const SearchResult asp2_res = search(asp2_pos, asp2_limits, asp2_stop, tt_asp2);
         CHECK(asp2_res.depth == 6);
         CHECK(asp2_res.score == 42);
-        CHECK(asp2_res.nodes == 6072);
+        CHECK(asp2_res.nodes == 6021);
     }
 
     // Дискриминирующая регрессия aspiration fail-high: на этой позиции
     // на глубине 6 поиск выходит за search_beta и после re-search получает
-    // score=145/best=d7e5/nodes=29839. Мутант, оставляющий только
-    // fail-low ветку, даёт score=141/nodes=11676 (best == d7e5 совпадает),
-    // то есть ловится по score и nodes.
+    // staged score=145/best=d7e5/nodes=30245. Мутант, оставляющий только
+    // fail-low ветку, даёт score=141 и другое число nodes (best == d7e5
+    // совпадает), то есть ловится по score и nodes.
     {
         Position asp_fh_pos;
         CHECK(asp_fh_pos.set("4rrk1/pp1n3p/3q2pQ/2pP4/2P1P3/P7/1P3PP1/3RR1K1 b - - 7 9"));
@@ -2531,7 +2767,7 @@ void test_search() {
         const SearchResult asp_fh_res = search(asp_fh_pos, asp_fh_limits, asp_fh_stop, tt_asp_fh);
         CHECK(asp_fh_res.depth == 6);
         CHECK(asp_fh_res.score == 145);
-        CHECK(asp_fh_res.nodes == 29839);
+        CHECK(asp_fh_res.nodes == 30245);
         CHECK(asp_fh_res.best == asp_fh_pos.move_from_uci("d7e5"));
         CHECK(asp_fh_res.best != MOVE_NONE && asp_fh_pos.is_legal(asp_fh_res.best));
     }
@@ -2859,6 +3095,7 @@ int main(int argc, char** argv) {
         test_lmr_reduction();
         test_check_extension();
         test_see();
+        test_movepicker();
         test_known_draw_pv();
         test_search();
         run_perft_cases(kQuickPerft, sizeof(kQuickPerft) / sizeof(kQuickPerft[0]));
@@ -2875,6 +3112,7 @@ int main(int argc, char** argv) {
         test_lmr_reduction();
         test_check_extension();
         test_see();
+        test_movepicker();
         test_known_draw_pv();
         test_search();
         run_perft_cases(kQuickPerft, sizeof(kQuickPerft) / sizeof(kQuickPerft[0]));
