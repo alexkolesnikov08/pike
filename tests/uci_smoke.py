@@ -4869,6 +4869,252 @@ def main() -> int:
                 assert_legal_bestmove(engine, line)
             engine.assert_no_extra_bestmove(0.02)
 
+        # Стандартный UCI-поток pondering: GUI присылает position ...
+        # moves M R (последний ход — ход-пондер R), то есть pos_ уже после
+        # M+R и теперь наш ход. Движок обязан сразу искать P+M+R, не
+        # дожидаясь ponderhit, и не применять R повторно. Это регрессия
+        # критического бага #37: раньше такой поток считался fallback и до
+        # ponderhit не печатал info depth.
+        best, reply, ponder_fen = fresh_prediction()
+        engine.send(f"position startpos moves {best} {reply}")
+        engine.send("go ponder wtime 5000 btime 5000 winc 0 binc 0")
+        window = engine.collect_for(0.35)
+        assert not any(s.startswith("bestmove ") for s in window), window
+        assert info_depths(window), (
+            f"standard ponder (position ... moves M R) did not search before "
+            f"ponderhit: {window!r}"
+        )
+        assert any(n > 0 for n in info_nodes(window)), window
+        assert_pvs_legal_for_fen(ponder_fen, window, "standard real ponder before hit")
+        started = time.perf_counter()
+        engine.send("ponderhit")
+        line, after_hit = engine.wait_line(
+            bestmove_predicate, 5.0, "bestmove after standard ponderhit"
+        )
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        assert_pvs_legal_for_fen(ponder_fen, after_hit, "standard real ponder after hit")
+        assert_live_bestmove(line)
+        real_move, _ = parse_bestmove(line)
+        assert is_legal_move_independent(ponder_fen, real_move), (line, ponder_fen)
+        assert_legal_ponder_reply(ponder_fen, line)
+        assert elapsed_ms < 1500.0, f"standard ponderhit bestmove too slow: {elapsed_ms:.1f} ms"
+        engine.assert_no_extra_bestmove(0.02)
+
+        # Стандартный поток: продолжение того же поиска (глубины растут, а
+        # не начинаются заново после ponderhit).
+        best, reply, ponder_fen = fresh_prediction()
+        engine.send(f"position startpos moves {best} {reply}")
+        engine.send("go ponder depth 8")
+        first_info, first_seen = engine.wait_line(
+            lambda s: s.startswith("info depth "), 10.0, "standard ponder first info depth"
+        )
+        assert_pvs_legal_for_fen(ponder_fen, first_seen, "standard ponder depth8 first info")
+        max_before = max(info_depths(first_seen))
+        assert not any(s.startswith("bestmove ") for s in first_seen), first_seen
+        engine.send("ponderhit")
+        line, after_hit = engine.wait_line(
+            bestmove_predicate, 10.0, "bestmove after standard depth8 ponderhit"
+        )
+        after_depths = info_depths(after_hit)
+        assert after_depths, after_hit
+        assert min(after_depths) > max_before, (max_before, after_depths)
+        assert_pvs_legal_for_fen(ponder_fen, after_hit, "standard ponder depth8 after hit")
+        real_move, _ = parse_bestmove(line)
+        assert is_legal_move_independent(ponder_fen, real_move), (line, ponder_fen)
+        assert_legal_ponder_reply(ponder_fen, line)
+        engine.assert_no_extra_bestmove(0.02)
+
+        # Стандартный поток: searchmoves валидируется в pos_ (уже после
+        # M+R), без повторного применения R, и ограничивает корневые ходы.
+        best, reply, ponder_fen = fresh_prediction()
+        engine.send(f"position startpos moves {best} {reply}")
+        engine.send("go ponder searchmoves e2e4 d2d4 depth 1")
+        window = engine.collect_for(0.25)
+        assert not any(s.startswith("bestmove ") for s in window), window
+        assert info_depths(window) == [1], window
+        assert_pvs_legal_for_fen(ponder_fen, window, "standard ponder searchmoves before hit")
+        engine.send("ponderhit")
+        line, after_hit = engine.wait_line(
+            bestmove_predicate, 5.0, "bestmove after standard ponder searchmoves hit"
+        )
+        assert_pvs_legal_for_fen(ponder_fen, after_hit, "standard ponder searchmoves after hit")
+        sm_move, _ = parse_bestmove(line)
+        assert sm_move in ("e2e4", "d2d4"), (line, ponder_fen)
+        assert is_legal_move_independent(ponder_fen, sm_move), (line, ponder_fen)
+        assert_legal_ponder_reply(ponder_fen, line)
+        engine.assert_no_extra_bestmove(0.02)
+
+        # Стандартный поток: movetime-бюджет после hit отсчитывается от hit.
+        best, reply, ponder_fen = fresh_prediction()
+        engine.send(f"position startpos moves {best} {reply}")
+        engine.send("go ponder movetime 150")
+        window = engine.collect_for(0.45)
+        assert not any(s.startswith("bestmove ") for s in window), window
+        assert info_depths(window), window
+        assert_pvs_legal_for_fen(ponder_fen, window, "standard ponder movetime before hit")
+        started = time.perf_counter()
+        engine.send("ponderhit")
+        line, after_hit = engine.wait_line(
+            bestmove_predicate, 5.0, "bestmove after standard movetime ponderhit"
+        )
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        assert_pvs_legal_for_fen(ponder_fen, after_hit, "standard ponder movetime after hit")
+        real_move, _ = parse_bestmove(line)
+        assert is_legal_move_independent(ponder_fen, real_move), (line, ponder_fen)
+        assert_legal_ponder_reply(ponder_fen, line)
+        assert 80.0 <= elapsed_ms < 1200.0, (
+            f"standard ponder movetime 150 after hit: {elapsed_ms:.1f} ms "
+            f"(must count from hit)"
+        )
+        engine.assert_no_extra_bestmove(0.02)
+
+        # Стандартный поток: бюджет часов должен браться для нашей стороны
+        # (после M+R ход белых): wtime 30 при overhead 30 даёт нулевой
+        # бюджет, поэтому после hit bestmove почти мгновенный. Если бы движок
+        # ошибочно взял btime (60000), поиск после hit шёл бы сотни мс.
+        best, reply, ponder_fen = fresh_prediction()
+        engine.send(f"position startpos moves {best} {reply}")
+        engine.send("go ponder wtime 30 btime 60000 winc 0 binc 0 movestogo 100")
+        window = engine.collect_for(0.2)
+        assert info_depths(window), window
+        assert not any(s.startswith("bestmove ") for s in window), window
+        started = time.perf_counter()
+        engine.send("ponderhit")
+        line, after_hit = engine.wait_line(
+            bestmove_predicate, 5.0, "bestmove after standard zero-budget ponderhit"
+        )
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        assert elapsed_ms < 300.0, (
+            f"standard ponder wtime 30 after hit: {elapsed_ms:.1f} ms "
+            f"(budget must use our side wtime, not btime)"
+        )
+        assert_pvs_legal_for_fen(ponder_fen, after_hit, "standard zero-budget after hit")
+        real_move, _ = parse_bestmove(line)
+        assert is_legal_move_independent(ponder_fen, real_move), (line, ponder_fen)
+        assert_legal_ponder_reply(ponder_fen, line)
+        engine.assert_no_extra_bestmove(0.02)
+
+        # Стандартный поток: stop до ponderhit прерывает идущий поиск.
+        best, reply, ponder_fen = fresh_prediction()
+        engine.send(f"position startpos moves {best} {reply}")
+        engine.send("go ponder movetime 5000")
+        window = engine.collect_for(0.25)
+        assert not any(s.startswith("bestmove ") for s in window), window
+        assert info_depths(window), window
+        started = time.perf_counter()
+        engine.send("stop")
+        line, stop_seen = engine.wait_line(
+            bestmove_predicate, 2.0, "bestmove after stop during standard ponder"
+        )
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        assert elapsed_ms < 1000.0, f"stop during standard ponder too slow: {elapsed_ms:.1f} ms"
+        assert_pvs_legal_for_fen(ponder_fen, stop_seen, "stop during standard ponder")
+        real_move, _ = parse_bestmove(line)
+        assert is_legal_move_independent(ponder_fen, real_move), (line, ponder_fen)
+        assert_legal_ponder_reply(ponder_fen, line)
+        engine.assert_no_extra_bestmove(0.02)
+
+        # Стандартный поток: поиск завершился по depth до hit — bestmove ждёт hit.
+        best, reply, ponder_fen = fresh_prediction()
+        engine.send(f"position startpos moves {best} {reply}")
+        engine.send("go ponder depth 1")
+        window = engine.collect_for(0.3)
+        assert info_depths(window) == [1], window
+        assert not any(s.startswith("bestmove ") for s in window), window
+        engine.send("ponderhit")
+        line, done_seen = engine.wait_line(
+            bestmove_predicate, 2.0, "bestmove after completed standard ponder + hit"
+        )
+        assert_pvs_legal_for_fen(ponder_fen, done_seen, "completed standard ponder hit")
+        real_move, _ = parse_bestmove(line)
+        assert is_legal_move_independent(ponder_fen, real_move), (line, ponder_fen)
+        assert_legal_ponder_reply(ponder_fen, line)
+        engine.assert_no_extra_bestmove(0.02)
+
+        # Стандартный поток: position/ucinewgame во время pondering глушат
+        # поиск/bestmove без зависания; ucinewgame сбрасывает предсказание.
+        for suppress_cmd in ("position startpos", "ucinewgame"):
+            best, reply, ponder_fen = fresh_prediction()
+            engine.send(f"position startpos moves {best} {reply}")
+            engine.send("go ponder movetime 5000")
+            window = engine.collect_for(0.25)
+            assert info_depths(window), window
+            assert not any(s.startswith("bestmove ") for s in window), window
+            engine.send(suppress_cmd)
+            engine.send("isready")
+            engine.expect_prefix("readyok", 5.0)
+            engine.assert_no_extra_bestmove(0.05)
+            if suppress_cmd == "ucinewgame":
+                engine.send(f"position startpos moves {best} {reply}")
+                engine.send("go ponder depth 1")
+                fallback_window = engine.collect_for(0.25)
+                assert not any(
+                    s.startswith("info depth ") for s in fallback_window
+                ), (suppress_cmd, fallback_window)
+                engine.send("ponderhit")
+                line, _ = engine.wait_line(
+                    bestmove_predicate,
+                    5.0,
+                    "bestmove after standard fallback ponder post-newgame",
+                )
+                assert_legal_bestmove(engine, line)
+            else:
+                engine.send("go depth 1")
+                line, _ = engine.wait_line(
+                    bestmove_predicate, 5.0, "bestmove after standard ponder suppressed"
+                )
+                assert_legal_bestmove(engine, line)
+            engine.assert_no_extra_bestmove(0.02)
+
+        # Стандартный поток: несовпавший ход-пондер R — это fallback, а не
+        # ложное срабатывание Child (до ponderhit info depth нет).
+        best, reply, ponder_fen = fresh_prediction()
+        child_fen = apply_legal_move_independent(STARTPOS_FEN, best)
+        assert child_fen is not None
+        other_reply = next(
+            m
+            for m in ("e7e5", "e7e6", "d7d5")
+            if m != reply and is_legal_move_independent(child_fen, m)
+        )
+        engine.send(f"position startpos moves {best} {other_reply}")
+        engine.send("go ponder depth 1")
+        fallback_window = engine.collect_for(0.25)
+        assert not any(
+            s.startswith("info depth ") for s in fallback_window
+        ), (other_reply, reply, fallback_window)
+        engine.send("ponderhit")
+        line, _ = engine.wait_line(
+            bestmove_predicate, 5.0, "bestmove after standard mismatch fallback"
+        )
+        assert_legal_bestmove(engine, line)
+        engine.assert_no_extra_bestmove(0.02)
+
+        # Стандартный поток: тот же последний ход R, но другой ключ позиции
+        # (другая партия) — Child не срабатывает (проверка key, а не только
+        # last_move), это fallback.
+        best, reply, ponder_fen = fresh_prediction()
+        same_last_alt_white = None
+        for candidate in ("e2e4", "d2d4", "g1f3", "b1c3"):
+            if candidate == best:
+                continue
+            alt_fen = apply_legal_move_independent(STARTPOS_FEN, candidate)
+            if alt_fen is not None and is_legal_move_independent(alt_fen, reply):
+                same_last_alt_white = candidate
+                break
+        assert same_last_alt_white is not None
+        engine.send(f"position startpos moves {same_last_alt_white} {reply}")
+        engine.send("go ponder depth 1")
+        fallback_window = engine.collect_for(0.25)
+        assert not any(
+            s.startswith("info depth ") for s in fallback_window
+        ), (same_last_alt_white, reply, fallback_window)
+        engine.send("ponderhit")
+        line, _ = engine.wait_line(
+            bestmove_predicate, 5.0, "bestmove after standard same-last-move fallback"
+        )
+        assert_legal_bestmove(engine, line)
+        engine.assert_no_extra_bestmove(0.02)
+
         # U3/U5: строгий разбор go. mate — fallback с предупреждением и
         # поиском (см. ниже); searchmoves поддерживается, а его
         # невалидный/пустой список отклоняется без поиска.

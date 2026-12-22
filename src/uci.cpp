@@ -242,48 +242,66 @@ void UCI::cmd_position(std::istringstream& is) {
     pos_ = std::move(next);
 }
 
-bool UCI::prediction_usable(Move& reply_out) {
+UCI::PredictionKind UCI::prediction_usable(Move& reply_out) {
     Move best = MOVE_NONE;
     Move reply = MOVE_NONE;
     Key parent_key = 0;
+    Key child_key = 0;
     {
         std::lock_guard<std::mutex> lock(bestmove_mutex_);
         best = last_bestmove_;
         reply = ponder_reply_;
         parent_key = ponder_parent_key_;
+        child_key = ponder_child_key_;
     }
     if (best == MOVE_NONE || reply == MOVE_NONE) {
-        return false;
+        return PredictionKind::None;
     }
-    if (pos_.last_move() != best || pos_.key() != parent_key) {
-        return false;
+    // Стандартный UCI-поток: GUI присылает position ... moves M R, то есть
+    // pos_ уже после хода-пондера соперника R, теперь наш ход. Ключ и
+    // last_move однозначно подтверждают позицию P+M+R.
+    if (pos_.last_move() == reply && pos_.key() == child_key) {
+        reply_out = reply;
+        return PredictionKind::Child;
     }
-    Position probe = pos_;
-    if (!probe.is_legal(reply)) {
-        return false;
+    // Нестандартный поток: position ... moves M, pos_ после нашего хода M
+    // (ход соперника); R должен быть легален в pos_ и применяется к копии.
+    if (pos_.last_move() == best && pos_.key() == parent_key) {
+        Position probe = pos_;
+        if (!probe.is_legal(reply)) {
+            return PredictionKind::None;
+        }
+        reply_out = reply;
+        return PredictionKind::Parent;
     }
-    reply_out = reply;
-    return true;
+    return PredictionKind::None;
 }
 
 void UCI::record_prediction(const Position& searched, const SearchResult& result) {
+    last_bestmove_ = MOVE_NONE;
+    ponder_reply_ = MOVE_NONE;
+    ponder_parent_key_ = 0;
+    ponder_child_key_ = 0;
     if (result.best == MOVE_NONE) {
-        last_bestmove_ = MOVE_NONE;
-        ponder_reply_ = MOVE_NONE;
-        ponder_parent_key_ = 0;
         return;
     }
     Position child = searched;
     if (!child.is_legal(result.best)) {
-        last_bestmove_ = MOVE_NONE;
-        ponder_reply_ = MOVE_NONE;
-        ponder_parent_key_ = 0;
         return;
     }
     child.make_move(result.best);
     last_bestmove_ = result.best;
-    ponder_reply_ = result.ponder;
     ponder_parent_key_ = child.key();
+    if (result.ponder == MOVE_NONE) {
+        return;
+    }
+    Position grandchild = child;
+    if (!grandchild.is_legal(result.ponder)) {
+        return;
+    }
+    grandchild.make_move(result.ponder);
+    ponder_reply_ = result.ponder;
+    ponder_child_key_ = grandchild.key();
 }
 
 void UCI::start_search(const Limits& limits) {
@@ -303,12 +321,19 @@ void UCI::start_search(const Limits& limits) {
 
     Position search_pos = pos_;
     bool ponder_prediction = false;
-    Move predicted_reply = MOVE_NONE;
-    if (limits.ponder && prediction_usable(predicted_reply)) {
-        // Настоящий pondering: сразу ищем позицию после предсказанного
-        // ответа соперника R (теперь наш ход), не дожидаясь ponderhit.
-        search_pos.make_move(predicted_reply);
-        ponder_prediction = true;
+    if (limits.ponder) {
+        Move predicted_reply = MOVE_NONE;
+        const PredictionKind kind = prediction_usable(predicted_reply);
+        if (kind == PredictionKind::Parent) {
+            // Нестандартный поток position ... moves M: применяем
+            // предсказанный ответ R (теперь наш ход).
+            search_pos.make_move(predicted_reply);
+            ponder_prediction = true;
+        } else if (kind == PredictionKind::Child) {
+            // Стандартный поток position ... moves M R: pos_ уже после R
+            // (наш ход), применять R повторно нельзя.
+            ponder_prediction = true;
+        }
     }
     const bool wait_before_search = limits.ponder && !ponder_prediction;
     const int move_overhead_ms = move_overhead_ms_;
@@ -326,6 +351,9 @@ void UCI::start_search(const Limits& limits) {
         // usable = remaining - Move Overhead; hard <= min(3*soft, 0.81*usable).
         // При известном запасе времени против часов соперника soft слегка
         // растёт (с капом по hard). Явный movetime сюда не попадает.
+        // В обоих вариантах предсказания (Parent после применения R и Child
+        // без него) search_pos — позиция P+M+R с нашим ходом, поэтому
+        // side_to_move() корректно выбирает наши часы (wtime/btime).
         if (search_limits.movetime < 0) {
             const Color us = search_pos.side_to_move();
             const long long raw_remaining = us == WHITE ? limits.wtime : limits.btime;
@@ -551,9 +579,15 @@ void UCI::cmd_go(std::istringstream& is) {
     }
     if (!raw_searchmoves.empty()) {
         Position context_pos = pos_;
-        Move predicted_reply = MOVE_NONE;
-        if (limits.ponder && prediction_usable(predicted_reply)) {
-            context_pos.make_move(predicted_reply);
+        if (limits.ponder) {
+            Move predicted_reply = MOVE_NONE;
+            const PredictionKind kind = prediction_usable(predicted_reply);
+            if (kind == PredictionKind::Parent) {
+                // Ходы searchmoves относятся к позиции после предсказанного R.
+                context_pos.make_move(predicted_reply);
+            }
+            // Child: pos_ уже после M+R (наш ход), R не применяем; None:
+            // fallback-поиск начнётся с pos_ после ponderhit.
         }
         for (const std::string& raw : raw_searchmoves) {
             Position probe = context_pos;
@@ -675,6 +709,7 @@ bool UCI::process_line(const std::string& line) {
             last_bestmove_ = MOVE_NONE;
             ponder_reply_ = MOVE_NONE;
             ponder_parent_key_ = 0;
+            ponder_child_key_ = 0;
         }
     } else if (command == "ponderhit") {
         {
