@@ -5267,6 +5267,216 @@ void test_syzygy_probe() {
     CHECK(!classify_syzygy_wdl(2, 50, true, -10, true, out));
 }
 
+void test_syzygy_corrupt_bodies() {
+    namespace fs = std::filesystem;
+    const std::string fixture_dir = PIKE_TEST_FIXTURE_DIR;
+    const auto read_file = [](const fs::path& path) {
+        std::ifstream in(path, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    const auto write_file = [](const fs::path& path, const std::string& bytes) {
+        std::ofstream out(path, std::ios::binary);
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    };
+    std::error_code ec;
+    const fs::path tmp = fs::temp_directory_path(ec) / "pike_syzygy_corrupt_bodies";
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+
+    const std::string good_wdl = read_file(fs::path(fixture_dir) / "KQvK.rtbw");
+    const std::string good_dtz = read_file(fs::path(fixture_dir) / "KQvK.rtbz");
+    const char* fen = "4k3/8/8/8/8/8/8/4KQ2 w - - 0 1";
+
+    // Валидный заголовок/размер, но нулевая таблица размеров блоков и
+    // смещённый индекс: разбор блока обязан быстро завершиться отказом.
+    {
+        std::string bad_dtz = good_dtz;
+        CHECK(bad_dtz.size() > 686);
+        // KQvK.rtbz: индексная запись на 662 (block=0, offset=0xffff),
+        // таблица размеров блоков на 668 (9 записей по 2 байта).
+        for (int i = 662; i < 666; ++i) {
+            bad_dtz[static_cast<std::size_t>(i)] = 0;
+        }
+        bad_dtz[666] = static_cast<char>(0xff);
+        bad_dtz[667] = static_cast<char>(0xff);
+        for (int i = 668; i < 686; ++i) {
+            bad_dtz[static_cast<std::size_t>(i)] = 0;
+        }
+        write_file(tmp / "KQvK.rtbw", good_wdl);
+        write_file(tmp / "KQvK.rtbz", bad_dtz);
+        SyzygyTablebase tb;
+        const SyzygyTablebase::LoadStats stats = tb.load(tmp.string());
+        CHECK(stats.wdl == 1 && stats.dtz == 1);
+        Position pos;
+        CHECK(pos.set(fen));
+        const std::string before = pos.fen();
+        int dtz = 99;
+        const auto start = std::chrono::steady_clock::now();
+        CHECK(!tb.probe_dtz(pos, dtz));
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - start)
+                                 .count();
+        CHECK(elapsed < 1000);
+        CHECK(pos.fen() == before);
+    }
+
+    // Испорченный флаг стороны DTZ заставляет fallback уходить в цикл
+    // ChangeStm; ограничение глубины должно вернуть отказ, а не зависнуть.
+    {
+        std::string bad_dtz = good_dtz;
+        CHECK(bad_dtz.size() > 10);
+        bad_dtz[10] = static_cast<char>(bad_dtz[10] ^ 0x01);
+        write_file(tmp / "KQvK.rtbw", good_wdl);
+        write_file(tmp / "KQvK.rtbz", bad_dtz);
+        SyzygyTablebase tb;
+        const SyzygyTablebase::LoadStats stats = tb.load(tmp.string());
+        CHECK(stats.wdl == 1 && stats.dtz == 1);
+        Position pos;
+        CHECK(pos.set(fen));
+        const std::string before = pos.fen();
+        int wdl = 99;
+        int dtz = 99;
+        CHECK(tb.probe_wdl(pos, wdl) && wdl == 2);
+        const auto start = std::chrono::steady_clock::now();
+        CHECK(!tb.probe_dtz(pos, dtz));
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - start)
+                                 .count();
+        CHECK(elapsed < 1000);
+        CHECK(pos.fen() == before);
+    }
+
+    // Усечения и порча полей заголовка/тела: без OOB и падений (в том
+    // числе под ASan/UBSan).
+    std::vector<std::string> variants;
+    {
+        std::string v = good_dtz;
+        v.resize(16);
+        variants.push_back(v);
+    }
+    {
+        std::string v = good_dtz;
+        v[11] = static_cast<char>(0xff); // blocksize
+        variants.push_back(v);
+    }
+    {
+        std::string v = good_dtz;
+        v[12] = static_cast<char>(0xff); // idxbits
+        variants.push_back(v);
+    }
+    {
+        std::string v = good_dtz;
+        for (int i = 14; i < 18; ++i) {
+            v[static_cast<std::size_t>(i)] = static_cast<char>(0xff);
+        }
+        variants.push_back(v);
+    }
+    {
+        std::string v = good_dtz;
+        v[18] = 0; // max_len < min_len
+        variants.push_back(v);
+    }
+    {
+        std::string v = good_dtz;
+        v[19] = static_cast<char>(0xff); // min_len
+        variants.push_back(v);
+    }
+    {
+        std::string v = good_dtz;
+        v[32] = static_cast<char>(0xff); // num_syms
+        v[33] = static_cast<char>(0xff);
+        variants.push_back(v);
+    }
+    {
+        std::string v = good_dtz;
+        v[34] = 0; // цикл в таблице паттернов (s1=0, s2=0)
+        v[35] = 0;
+        v[36] = 0;
+        variants.push_back(v);
+    }
+    {
+        std::string v = good_dtz;
+        for (int i = 662; i < 666; ++i) {
+            v[static_cast<std::size_t>(i)] = static_cast<char>(0xff);
+        }
+        variants.push_back(v);
+    }
+    {
+        std::string v = good_dtz;
+        for (std::size_t i = 704; i < v.size(); ++i) {
+            v[i] = 0;
+        }
+        variants.push_back(v);
+    }
+    for (const std::string& variant : variants) {
+        write_file(tmp / "KQvK.rtbw", good_wdl);
+        write_file(tmp / "KQvK.rtbz", variant);
+        SyzygyTablebase tb;
+        const SyzygyTablebase::LoadStats stats = tb.load(tmp.string());
+        CHECK(stats.wdl == 1 && stats.dtz == 1);
+        Position pos;
+        CHECK(pos.set(fen));
+        const std::string before = pos.fen();
+        const Key before_key = pos.key();
+        int wdl = 99;
+        int dtz = 99;
+        const auto start = std::chrono::steady_clock::now();
+        tb.probe_wdl(pos, wdl);
+        tb.probe_dtz(pos, dtz);
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - start)
+                                 .count();
+        CHECK(elapsed < 1000);
+        CHECK(pos.fen() == before);
+        CHECK(pos.key() == before_key);
+    }
+
+    // Зеркальное имя файла (KvKQ) находит таблицу и даёт те же значения.
+    {
+        const fs::path mirror_dir = tmp / "mirror";
+        fs::create_directories(mirror_dir, ec);
+        write_file(mirror_dir / "KvKQ.rtbw", good_wdl);
+        write_file(mirror_dir / "KvKQ.rtbz", good_dtz);
+        SyzygyTablebase tb;
+        const SyzygyTablebase::LoadStats stats = tb.load(mirror_dir.string());
+        CHECK(stats.wdl == 1 && stats.dtz == 1);
+        struct Case {
+            const char* fen;
+            int wdl;
+            int dtz;
+        };
+        const Case cases[] = {
+            {"4k3/8/8/8/8/8/8/4KQ2 w - - 0 1", 2, 15},
+            {"4k3/8/8/8/8/8/8/4KQ2 b - - 0 1", -2, -18},
+            {"4k2q/8/8/8/8/8/8/4K3 w - - 0 1", -2, -16},
+            {"4k2q/8/8/8/8/8/8/4K3 b - - 0 1", 2, 13},
+        };
+        for (const Case& c : cases) {
+            Position pos;
+            CHECK(pos.set(c.fen));
+            int wdl = 99;
+            int dtz = 99;
+            CHECK(tb.probe_wdl(pos, wdl) && wdl == c.wdl);
+            CHECK(tb.probe_dtz(pos, dtz) && dtz == c.dtz);
+        }
+    }
+
+    // Неподдерживаемые материалы (>4 фигур или enc_type != 0) пропускаются.
+    {
+        const fs::path unsupported_dir = tmp / "unsupported";
+        fs::create_directories(unsupported_dir, ec);
+        write_file(unsupported_dir / "KQQvKQ.rtbw", good_wdl);
+        write_file(unsupported_dir / "KRRvK.rtbw", good_wdl);
+        SyzygyTablebase tb;
+        const SyzygyTablebase::LoadStats stats = tb.load(unsupported_dir.string());
+        CHECK(stats.wdl == 0 && stats.dtz == 0);
+        CHECK(stats.skipped == 2);
+        CHECK(tb.empty());
+    }
+
+    fs::remove_all(tmp, ec);
+}
+
 void test_syzygy_search() {
     const std::string fixture_dir = PIKE_TEST_FIXTURE_DIR;
     SyzygyTablebase tb;
@@ -5859,6 +6069,7 @@ int main(int argc, char** argv) {
         test_search_iir();
         test_search_history_persistence();
         test_syzygy_probe();
+        test_syzygy_corrupt_bodies();
         test_syzygy_search();
         test_uci_fuzz_syzygy();
         test_ponder_search();
@@ -5894,6 +6105,7 @@ int main(int argc, char** argv) {
         test_search_iir();
         test_search_history_persistence();
         test_syzygy_probe();
+        test_syzygy_corrupt_bodies();
         test_syzygy_search();
         test_uci_fuzz_syzygy();
         test_ponder_search();
