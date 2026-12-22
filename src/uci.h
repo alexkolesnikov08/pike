@@ -71,6 +71,9 @@ class UCI {
     std::mutex bestmove_mutex_;
     std::mutex output_mutex_;
     TranspositionTable tt_;
+    // Move Overhead (UCI-опция): запас на оверхед интерфейса, 0..5000 мс.
+    // ucinewgame значение не сбрасывает.
+    int move_overhead_ms_ = kDefaultMoveOverheadMs;
     // Переносимое между ходами состояние эвристик поиска; сбрасывается на
     // ucinewgame, сохраняется между position/go без ucinewgame.
     SearchState search_state_;

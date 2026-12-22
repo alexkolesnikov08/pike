@@ -1029,6 +1029,373 @@ void test_soft_gate() {
     }
 }
 
+void test_time_management() {
+    // Move Overhead: 0 / 30 / 5000, overhead > remaining, отрицательные и
+    // предельные значения, насыщение 24 ч.
+    {
+        const TimeBudget overhead0 = compute_time_budget(1000, 0, 0, 0);
+        CHECK(overhead0.soft_ms == 50);
+        CHECK(overhead0.hard_ms == 150);
+        const TimeBudget overhead30 = compute_time_budget(1000, 0, 0, 30);
+        CHECK(overhead30.soft_ms == 48);
+        CHECK(overhead30.hard_ms == 144);
+        const TimeBudget overhead_default = compute_time_budget(1000, 0, 0);
+        CHECK(overhead_default.soft_ms == 48);
+        CHECK(overhead_default.hard_ms == 144);
+        // overhead == remaining и overhead > remaining -> usable=0 -> {0,0}.
+        const TimeBudget overhead_eq = compute_time_budget(5000, 1000, 0, 5000);
+        CHECK(overhead_eq.soft_ms == 0);
+        CHECK(overhead_eq.hard_ms == 0);
+        const TimeBudget overhead_gt = compute_time_budget(1000, 1000, 1, 5000);
+        CHECK(overhead_gt.soft_ms == 0);
+        CHECK(overhead_gt.hard_ms == 0);
+        // 5000 при remaining=6000: usable=1000 -> те же (50,150), что и 0/1000.
+        const TimeBudget overhead_big = compute_time_budget(6000, 0, 0, 5000);
+        CHECK(overhead_big.soft_ms == 50);
+        CHECK(overhead_big.hard_ms == 150);
+        // Отрицательный overhead = 0 (не увеличивает usable сверх remaining).
+        const TimeBudget overhead_neg = compute_time_budget(1000, 0, 0, -1);
+        CHECK(overhead_neg.soft_ms == 50);
+        CHECK(overhead_neg.hard_ms == 150);
+        const TimeBudget overhead_min = compute_time_budget(1000, 0, 0, LLONG_MIN);
+        CHECK(overhead_min.soft_ms == 50);
+        CHECK(overhead_min.hard_ms == 150);
+        const TimeBudget overhead_max = compute_time_budget(1000, 0, 0, LLONG_MAX);
+        CHECK(overhead_max.soft_ms == 0);
+        CHECK(overhead_max.hard_ms == 0);
+        // remaining LLONG_MAX/LLONG_MIN и increment LLONG_MIN.
+        const TimeBudget remaining_max = compute_time_budget(LLONG_MAX, 0, 0, 30);
+        CHECK(remaining_max.soft_ms == 4319998);
+        CHECK(remaining_max.hard_ms == 12959994);
+        const TimeBudget remaining_min = compute_time_budget(LLONG_MIN, 0, 0, 0);
+        CHECK(remaining_min.soft_ms == -1);
+        CHECK(remaining_min.hard_ms == -1);
+        const TimeBudget inc_min = compute_time_budget(1000, LLONG_MIN, 0, 30);
+        CHECK(inc_min.soft_ms == 48);
+        CHECK(inc_min.hard_ms == 144);
+    }
+
+    // movestogo: 1 / 20 / 0 / отрицательный / INT_MIN / INT_MAX; hard не выше
+    // 0.81*usable и usable с учётом Move Overhead.
+    {
+        const TimeBudget movestogo1 = compute_time_budget(1000, 0, 1);
+        CHECK(movestogo1.soft_ms == 785);
+        CHECK(movestogo1.hard_ms == 785);
+        const TimeBudget movestogo1_inc = compute_time_budget(1000, 10000, 1);
+        CHECK(movestogo1_inc.soft_ms == 785);
+        CHECK(movestogo1_inc.hard_ms == 785);
+        const TimeBudget movestogo1_no_time = compute_time_budget(1000, 0, 1, 5000);
+        CHECK(movestogo1_no_time.soft_ms == 0);
+        CHECK(movestogo1_no_time.hard_ms == 0);
+        const TimeBudget movestogo20 = compute_time_budget(1000, 0, 20);
+        CHECK(movestogo20.soft_ms == 48);
+        CHECK(movestogo20.hard_ms == 144);
+        const TimeBudget movestogo0 = compute_time_budget(1000, 0, 0);
+        CHECK(movestogo0.soft_ms == 48);
+        CHECK(movestogo0.hard_ms == 144);
+        const TimeBudget movestogo_neg = compute_time_budget(1000, 0, -5);
+        CHECK(movestogo_neg.soft_ms == 48);
+        CHECK(movestogo_neg.hard_ms == 144);
+        const TimeBudget movestogo_intmin = compute_time_budget(1000, 0, INT_MIN);
+        CHECK(movestogo_intmin.soft_ms == 48);
+        CHECK(movestogo_intmin.hard_ms == 144);
+        const TimeBudget movestogo_intmax = compute_time_budget(1000, 0, INT_MAX);
+        CHECK(movestogo_intmax.soft_ms == 20);
+        CHECK(movestogo_intmax.hard_ms == 20);
+    }
+
+    // Часы соперника: неизвестно/больше/равно -> без изменений; меньше или
+    // равно половине нашего остатка -> soft ×6/5 с капом по hard.
+    {
+        const TimeBudget opp_unknown = compute_time_budget(1000, 0, 0, 30, -1);
+        CHECK(opp_unknown.soft_ms == 48);
+        CHECK(opp_unknown.hard_ms == 144);
+        const TimeBudget opp_neg = compute_time_budget(1000, 0, 0, 30, INT_MIN);
+        CHECK(opp_neg.soft_ms == 48);
+        CHECK(opp_neg.hard_ms == 144);
+        const TimeBudget opp_less = compute_time_budget(1000, 0, 0, 30, 200);
+        CHECK(opp_less.soft_ms == 57);
+        CHECK(opp_less.hard_ms == 144);
+        // Граница 2*opp == remaining (у нас ровно двукратный запас).
+        const TimeBudget opp_half = compute_time_budget(1000, 0, 0, 30, 500);
+        CHECK(opp_half.soft_ms == 57);
+        CHECK(opp_half.hard_ms == 144);
+        const TimeBudget opp_zero = compute_time_budget(1000, 0, 0, 30, 0);
+        CHECK(opp_zero.soft_ms == 57);
+        CHECK(opp_zero.hard_ms == 144);
+        const TimeBudget opp_more = compute_time_budget(1000, 0, 0, 30, 501);
+        CHECK(opp_more.soft_ms == 48);
+        CHECK(opp_more.hard_ms == 144);
+        const TimeBudget opp_equal = compute_time_budget(1000, 0, 0, 30, 1000);
+        CHECK(opp_equal.soft_ms == 48);
+        CHECK(opp_equal.hard_ms == 144);
+        const TimeBudget opp_huge = compute_time_budget(1000, 0, 0, 30, INT_MAX);
+        CHECK(opp_huge.soft_ms == 48);
+        CHECK(opp_huge.hard_ms == 144);
+        const TimeBudget opp_max = compute_time_budget(1000, 0, 0, 30, LLONG_MAX);
+        CHECK(opp_max.soft_ms == 48);
+        CHECK(opp_max.hard_ms == 144);
+        // Бонус не поднимает soft выше hard (movestogo=1: soft==hard==785).
+        const TimeBudget opp_cap = compute_time_budget(1000, 0, 1, 30, 0);
+        CHECK(opp_cap.soft_ms == 785);
+        CHECK(opp_cap.hard_ms == 785);
+        // Минимум kMinThink не меняется бонусом при малом base.
+        const TimeBudget opp_small = compute_time_budget(100, 0, 0, 30, 0);
+        CHECK(opp_small.soft_ms == 20);
+        CHECK(opp_small.hard_ms == 20);
+        // Насыщение 24 ч с бонусом: hard не меняется, soft <= hard.
+        const TimeBudget opp_sat = compute_time_budget(kMaxTimeBudgetMs, LLONG_MAX, 0, 30, 0);
+        CHECK(opp_sat.soft_ms == 57023997);
+        CHECK(opp_sat.hard_ms == 69983975);
+        CHECK(opp_sat.soft_ms <= opp_sat.hard_ms);
+    }
+
+    // Инварианты на сетке входов: 0 <= soft <= hard <= 0.81*usable.
+    for (const long long remaining :
+         {0LL, 1LL, 30LL, 31LL, 33LL, 40LL, 100LL, 1000LL, 600000LL, kMaxTimeBudgetMs, LLONG_MAX}) {
+        for (const long long overhead : {0LL, 30LL, 100LL, 5000LL, LLONG_MAX}) {
+            for (const int movestogo : {-1, 0, 1, 2, 20, 100, INT_MAX}) {
+                for (const long long opponent : {-1LL, 0LL, 100LL, 1000LL, LLONG_MAX}) {
+                    const TimeBudget budget =
+                        compute_time_budget(remaining, 1000, movestogo, overhead, opponent);
+                    CHECK(budget.soft_ms >= 0);
+                    CHECK(budget.hard_ms >= 0);
+                    CHECK(budget.soft_ms <= budget.hard_ms);
+                    const long long rem = std::min(std::max(remaining, 0LL), kMaxTimeBudgetMs);
+                    const long long ov = std::clamp(overhead, 0LL, kMaxTimeBudgetMs);
+                    const long long usable = std::max(0LL, rem - ov);
+                    CHECK(budget.hard_ms <= (81 * usable) / 100);
+                }
+            }
+        }
+    }
+
+    // Прогноз следующей итерации и расширенный soft/hard-гейт.
+    {
+        CHECK(forecast_next_iteration_ms(-5) == 0);
+        CHECK(forecast_next_iteration_ms(0) == 0);
+        CHECK(forecast_next_iteration_ms(1) == 2);
+        CHECK(forecast_next_iteration_ms(100) == 200);
+        CHECK(forecast_next_iteration_ms(kMaxTimeBudgetMs / kNextIterFactor) == kMaxTimeBudgetMs);
+        CHECK(forecast_next_iteration_ms(LLONG_MAX) == kMaxTimeBudgetMs);
+        // Стабильная итерация: прогноз укладывается ровно в soft (граница <=)
+        // и не укладывается при большем на 1.
+        CHECK(!should_stop_for_soft_budget(400, 1000, false, 300, 2000));
+        CHECK(should_stop_for_soft_budget(400, 1000, false, 301, 2000));
+        CHECK(should_stop_for_soft_budget(401, 1000, false, 300, 2000));
+        // Порог 50% soft по-прежнему работает при нулевом прогнозе.
+        CHECK(!should_stop_for_soft_budget(500, 1000, false, 0, 2000));
+        CHECK(should_stop_for_soft_budget(501, 1000, false, 0, 2000));
+        // Нестабильная: soft-гейт и soft-прогноз отключены, hard-прогноз
+        // действует (граница ровно hard — ещё стартуем, +1 — уже нет).
+        CHECK(!should_stop_for_soft_budget(900, 1000, true, 100, 2000));
+        CHECK(!should_stop_for_soft_budget(1800, 1000, true, 100, 2000));
+        CHECK(should_stop_for_soft_budget(1801, 1000, true, 100, 2000));
+        CHECK(!should_stop_for_soft_budget(1000000, 1000, true, 0, -1));
+        // soft < 0 (movetime/infinite/depth/nodes): гейт и прогноз выключены.
+        CHECK(!should_stop_for_soft_budget(1000000, -1, false, 1000000, 100));
+        CHECK(!should_stop_for_soft_budget(1000000, -1, true, 1000000, 100));
+        // Отрицательная длительность -> прогноз 0; большие значения без
+        // переполнения при вычислении elapsed + forecast.
+        CHECK(!should_stop_for_soft_budget(400, 1000, false, -100, 2000));
+        CHECK(!should_stop_for_soft_budget(LLONG_MAX - 2, LLONG_MAX, true, 1, LLONG_MAX));
+        CHECK(should_stop_for_soft_budget(LLONG_MAX - 1, LLONG_MAX, true, 1, LLONG_MAX));
+        // should_start_next_iteration: первая итерация всегда стартует,
+        // дальше — тот же гейт с прогнозом и hard-капом.
+        CHECK(should_start_next_iteration(1, 1000000, 0, false, 1000000, 0));
+        CHECK(!should_start_next_iteration(2, 400, 1000, false, 301, 2000));
+        CHECK(should_start_next_iteration(2, 400, 1000, false, 300, 2000));
+        CHECK(!should_start_next_iteration(2, 1801, 1000, true, 100, 2000));
+        CHECK(should_start_next_iteration(2, 1800, 1000, true, 100, 2000));
+        CHECK(should_start_next_iteration(2, 1000000, -1, false, 1000000, 100));
+    }
+
+    // Скачок оценки: строго > kScoreJumpCp, без UB на краях int; переход в
+    // мат считается нестабильностью.
+    {
+        CHECK(kScoreJumpCp == 50);
+        CHECK(!is_score_jump(100, 100));
+        CHECK(!is_score_jump(100, 150));
+        CHECK(!is_score_jump(100, 50));
+        CHECK(is_score_jump(100, 151));
+        CHECK(is_score_jump(100, 49));
+        CHECK(is_score_jump(-100, -151));
+        CHECK(is_score_jump(-100, -49));
+        CHECK(is_score_jump(0, INT_MAX));
+        CHECK(is_score_jump(INT_MIN, INT_MAX));
+        CHECK(is_score_jump(INT_MIN, INT_MIN + 51));
+        CHECK(!is_score_jump(INT_MIN, INT_MIN + 50));
+        CHECK(is_score_jump(0, 31000 - 5));
+    }
+
+    // Интеграция прогноза: stable-итерация, elapsed=150 <= soft/2=200, но
+    // 150 + 2*150 = 450 > soft=400 — новая итерация не стартует. Мутант без
+    // прогноза уходит дальше глубины 1 (на этой позиции до depth 6).
+    {
+        Position pos;
+        CHECK(pos.set("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"));
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 6;
+        limits.soft_time = 400;
+        limits.hard_time = 10000;
+        std::atomic<bool> stop{false};
+        long long fake_ms = 0;
+        int info_count = 0;
+        const SearchResult res = search(
+            pos, limits, stop, tt,
+            [&](const SearchInfo& info) {
+                ++info_count;
+                if (info.depth == 1) {
+                    fake_ms = 150;
+                }
+            },
+            [&] { return fake_ms; });
+        CHECK(res.depth == 1);
+        CHECK(info_count == 1);
+        CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
+    }
+    // Контроль: тот же старт с elapsed=100 (100 + 2*100 = 300 <= soft=400)
+    // прогноз укладывается — глубина 2 стартует.
+    {
+        Position pos;
+        CHECK(pos.set("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"));
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 2;
+        limits.soft_time = 400;
+        limits.hard_time = 10000;
+        std::atomic<bool> stop{false};
+        long long fake_ms = 0;
+        int info_count = 0;
+        const SearchResult res = search(
+            pos, limits, stop, tt,
+            [&](const SearchInfo& info) {
+                ++info_count;
+                if (info.depth == 1) {
+                    fake_ms = 100;
+                }
+            },
+            [&] { return fake_ms; });
+        CHECK(res.depth == 2);
+        CHECK(info_count == 2);
+    }
+
+    // Нестабильная итерация (fail-low на глубине 6) идёт дальше soft, но
+    // hard-прогноз 250 + 2*250 = 750: при hard=750 глубина 7 стартует, при
+    // hard=749 — нет. Мутант, игнорирующий hard-прогноз, уходит в depth 7
+    // даже при hard=749.
+    for (const long long hard_ms : {749LL, 750LL}) {
+        Position pos;
+        CHECK(pos.set("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"));
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 7;
+        limits.soft_time = 400;
+        limits.hard_time = hard_ms;
+        std::atomic<bool> stop{false};
+        long long fake_ms = 0;
+        int info_count = 0;
+        const SearchResult res = search(
+            pos, limits, stop, tt,
+            [&](const SearchInfo& info) {
+                ++info_count;
+                if (info.depth == 6) {
+                    fake_ms = 250;
+                }
+            },
+            [&] { return fake_ms; });
+        const int expected_depth = hard_ms == 750 ? 7 : 6;
+        CHECK(res.depth == expected_depth);
+        CHECK(info_count == expected_depth);
+        CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
+    }
+
+    // Fail-high на корне (aspiration re-search на глубине 5: score 1051 ->
+    // 1087, лучший ход тот же, скачок 36 <= 50 cp) помечает итерацию
+    // нестабильной: при elapsed=250 > soft/2 поиск обязан начать глубину 6.
+    // Мутант без root_fail_high останавливается на глубине 5.
+    {
+        Position pos;
+        CHECK(pos.set("4k3/P7/8/8/8/8/8/4K3 w - - 0 1"));
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 6;
+        limits.soft_time = 400;
+        limits.hard_time = 10000;
+        std::atomic<bool> stop{false};
+        long long fake_ms = 0;
+        int info_count = 0;
+        const SearchResult res = search(
+            pos, limits, stop, tt,
+            [&](const SearchInfo& info) {
+                ++info_count;
+                if (info.depth == 5) {
+                    fake_ms = 250;
+                }
+            },
+            [&] { return fake_ms; });
+        CHECK(res.depth == 6);
+        CHECK(info_count == 6);
+        CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
+    }
+
+    // Скачок оценки на глубине 2 (151 -> 98, diff 53 > 50; лучший ход тот же,
+    // aspiration ещё не работает) помечает итерацию нестабильной: при
+    // elapsed=250 > soft/2 поиск обязан начать глубину 3. Мутант без
+    // score_jump останавливается на глубине 2.
+    {
+        Position pos;
+        CHECK(pos.set("4k3/8/8/8/1p6/8/8/1N2K3 w - - 0 1"));
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 3;
+        limits.soft_time = 400;
+        limits.hard_time = 10000;
+        std::atomic<bool> stop{false};
+        long long fake_ms = 0;
+        int info_count = 0;
+        const SearchResult res = search(
+            pos, limits, stop, tt,
+            [&](const SearchInfo& info) {
+                ++info_count;
+                if (info.depth == 2) {
+                    fake_ms = 250;
+                }
+            },
+            [&] { return fake_ms; });
+        CHECK(res.depth == 3);
+        CHECK(info_count == 3);
+        CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
+    }
+
+    // Явный movetime (soft_ms = -1): прогноз не применяется даже при
+    // elapsed=6000 и last_dur=6000 при hard=10000 — глубина 3 стартует.
+    {
+        Position pos;
+        CHECK(pos.set("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"));
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 3;
+        limits.movetime = 10000;
+        std::atomic<bool> stop{false};
+        long long fake_ms = 0;
+        int info_count = 0;
+        const SearchResult res = search(
+            pos, limits, stop, tt,
+            [&](const SearchInfo& info) {
+                ++info_count;
+                if (info.depth == 1) {
+                    fake_ms = 6000;
+                }
+            },
+            [&] { return fake_ms; });
+        CHECK(res.depth == 3);
+        CHECK(info_count == 3);
+        CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
+    }
+}
+
 void test_lmr_reduction() {
     // Эталон: старая double-формула с теми же клампами, что у Q16-helper
     // (индексы логарифмов зажаты в [1, 256], редукция — в [0, depth-2]).
@@ -4719,6 +5086,7 @@ int main(int argc, char** argv) {
         test_tt_clusters_eval_aging();
         test_move_parsing();
         test_soft_gate();
+        test_time_management();
         test_lmr_reduction();
         test_check_extension();
         test_rfp();
@@ -4749,6 +5117,7 @@ int main(int argc, char** argv) {
         test_tt_clusters_eval_aging();
         test_move_parsing();
         test_soft_gate();
+        test_time_management();
         test_lmr_reduction();
         test_check_extension();
         test_rfp();

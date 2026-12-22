@@ -55,21 +55,61 @@ struct TimeBudget {
     long long hard_ms;
 };
 
+// Максимальный горизонт часов и бюджета — 24 ч (насыщение всех входов).
+constexpr long long kMaxTimeBudgetMs = 24LL * 60 * 60 * 1000;
+
+// UCI-опция Move Overhead: запас на передачу хода/оверхед интерфейса.
+constexpr int kDefaultMoveOverheadMs = 30;
+constexpr int kMinMoveOverheadMs = 0;
+constexpr int kMaxMoveOverheadMs = 5000;
+
+// Порог скачка оценки между итерациями, cp. Скачок больше порога (включая
+// переходы в мат/из мата: их |diff| заведомо больше) помечает итерацию
+// нестабильной, чтобы поиск не останавливался на soft-гейте.
+constexpr int kScoreJumpCp = 50;
+
+// Прогноз длительности следующей итерации: консервативный множитель 2 к
+// времени последней итерации. Насыщение 24 ч, неположительный вход -> 0.
+constexpr int kNextIterFactor = 2;
+
 // Чистый расчёт бюджета времени (насыщение 24 ч, см. реализацию).
 // remaining_ms < 0 -> {-1, -1} (нет данных о часах).
-TimeBudget compute_time_budget(long long remaining_ms, long long increment_ms, int movestogo);
+// move_overhead_ms зажимается в [0, 24 ч] (отрицательный = 0), вычитается из
+// остатка до расчёта usable; overhead >= remaining даёт {0, 0}.
+// opponent_remaining_ms < 0 — часы соперника неизвестны (поведение прежнее).
+// Если часы соперника известны и не превышают половины нашего остатка
+// (у нас минимум двукратный запас), soft умножается на 6/5, но не выше hard:
+// hard и hard_cap (0.81 * usable) не меняются, риск таймфорфейта не растёт.
+TimeBudget compute_time_budget(long long remaining_ms, long long increment_ms, int movestogo,
+                               long long move_overhead_ms = kDefaultMoveOverheadMs,
+                               long long opponent_remaining_ms = -1);
 
-// Soft-гейт между итерациями поиска: новую итерацию не начинаем, если
-// прошло строго больше половины soft-бюджета. Исключение — нестабильная
-// прошлая итерация (unstable_last): тогда поиск идёт дальше, до hard.
-// soft_ms < 0 — soft-гейт отключён. Чистая функция — тестируется truth table.
-bool should_stop_for_soft_budget(long long elapsed_ms, long long soft_ms,
-                                 bool unstable_last) noexcept;
+// Прогноз следующей итерации по длительности последней: 0 при <= 0,
+// kNextIterFactor * last_iter_duration_ms с насыщением на 24 ч. Чистая функция.
+long long forecast_next_iteration_ms(long long last_iter_duration_ms) noexcept;
+
+// Скачок оценки между итерациями: |score - prev_score| > kScoreJumpCp.
+// Арифметика в 64 битах (без UB на INT_MIN/INT_MAX). Переходы в мат/из мата
+// считаются нестабильностью (их разница велика), но поиск по мату и так
+// завершается отдельно. Чистая функция.
+bool is_score_jump(int prev_score, int score) noexcept;
+
+// Soft-гейт между итерациями поиска. soft_ms < 0 — гейт и прогноз отключены
+// (movetime/infinite/depth/nodes). Для стабильной итерации: не начинаем, если
+// elapsed > soft/2 ИЛИ elapsed + forecast(last_iter_duration) > soft.
+// Для нестабильной итерации (unstable_last): soft-гейт и soft-прогноз не
+// применяются, но если hard_ms >= 0 и elapsed + forecast > hard_ms — не
+// начинаем (заведомо не успеваем до жёсткого дедлайна). hard_ms < 0 — без
+// hard-прогноза (прежнее поведение). Чистая функция — тестируется truth table.
+bool should_stop_for_soft_budget(long long elapsed_ms, long long soft_ms, bool unstable_last,
+                                 long long last_iter_duration_ms = 0,
+                                 long long hard_ms = -1) noexcept;
 
 // Решение о старте очередной итерации в run(): первая итерация (depth<=1)
-// стартует всегда, дальше действует soft-гейт выше. Чистая функция.
+// стартует всегда, дальше действует гейт выше. Чистая функция.
 bool should_start_next_iteration(int depth, long long elapsed_ms, long long soft_ms,
-                                 bool unstable_last) noexcept;
+                                 bool unstable_last, long long last_iter_duration_ms = 0,
+                                 long long hard_ms = -1) noexcept;
 
 // Редукция LMR для тихого хода: 1 + int(ln(depth) * ln(legal) / 2) по
 // целочисленной Q16-таблице логарифмов (search.cpp), с зажимом индексов

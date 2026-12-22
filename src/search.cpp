@@ -102,9 +102,8 @@ class Searcher {
           elapsed_fn_(elapsed_ms_fn), state_(search_state),
           tried_quiets_(static_cast<std::size_t>(MAX_PLY)),
           picker_workspaces_(static_cast<std::size_t>(MAX_PLY)) {
-        constexpr long long kMaxTimeoutMs = 24LL * 60 * 60 * 1000; // сатурация 24 ч
         const auto clamp_ms = [&](long long value) {
-            return value < 0 ? value : std::min(value, kMaxTimeoutMs);
+            return value < 0 ? value : std::min(value, kMaxTimeBudgetMs);
         };
         if (limits_.movetime >= 0) {
             // Явный movetime: soft-гейт не нужен, работаем до hard=movetime.
@@ -207,16 +206,28 @@ class Searcher {
         result.best = fallback;
 
         int prev_score = 0;
+        long long iter_start_ms = 0;
+        bool have_prev_iter = false;
         for (int depth = 1; depth <= max_depth; ++depth) {
             if (check_limits()) {
                 break;
             }
-            // Новую итерацию не начинаем, если прошло больше 50% soft.
-            // Если прошлая итерация была нестабильной (fail-low на корне или
-            // смена лучшего хода), следующий шаг идёт до hard.
-            if (!should_start_next_iteration(depth, elapsed_ms(), soft_ms_, unstable_last_)) {
+            const long long now_ms = elapsed_ms();
+            long long last_iter_duration_ms = 0;
+            if (depth > 1 && have_prev_iter) {
+                last_iter_duration_ms = std::max(0LL, now_ms - iter_start_ms);
+            }
+            // Новую итерацию не начинаем, если прошло больше 50% soft или
+            // прогноз следующей итерации (2x времени прошлой) не укладывается
+            // в soft. Нестабильная прошлая итерация (fail-low/fail-high на
+            // корне, смена лучшего хода, скачок оценки) идёт дальше до hard,
+            // но не стартует, если прогноз не укладывается и в hard.
+            if (!should_start_next_iteration(depth, now_ms, soft_ms_, unstable_last_,
+                                             last_iter_duration_ms, hard_ms_)) {
                 break;
             }
+            iter_start_ms = now_ms;
+            have_prev_iter = true;
 
             root_depth_ = depth;
             const bool use_aspiration = depth >= 5 && std::abs(prev_score) < MATE - MAX_PLY;
@@ -224,6 +235,7 @@ class Searcher {
             int search_alpha = use_aspiration ? std::max(-INF, prev_score - window) : -INF;
             int search_beta = use_aspiration ? std::min(INF, prev_score + window) : INF;
             bool root_fail_low = false;
+            bool root_fail_high = false;
             int score = 0;
 
             while (true) {
@@ -237,8 +249,11 @@ class Searcher {
                 }
                 if ((score <= search_alpha && search_alpha > -INF) ||
                     (score >= search_beta && search_beta < INF)) {
-                    if (score <= search_alpha) {
+                    if (score <= search_alpha && search_alpha > -INF) {
                         root_fail_low = true;
+                    }
+                    if (score >= search_beta && search_beta < INF) {
+                        root_fail_high = true;
                     }
                     if (std::abs(score) > MATE - MAX_PLY) {
                         search_alpha = -INF;
@@ -265,11 +280,12 @@ class Searcher {
 
             const Move best = pv_length_[0] > 0 ? pv_table_[0][0] : result.best;
             const bool best_changed = depth > 1 && result.best != MOVE_NONE && best != result.best;
+            const bool score_jump = depth > 1 && is_score_jump(prev_score, score);
             result.best = best;
             result.score = score;
             result.depth = depth;
             prev_score = score;
-            unstable_last_ = best_changed || root_fail_low;
+            unstable_last_ = best_changed || root_fail_low || root_fail_high || score_jump;
 
             if (on_info_) {
                 SearchInfo info;
@@ -1332,14 +1348,54 @@ bool SearchState::has_any_continuation() const noexcept {
     return false;
 }
 
-bool should_stop_for_soft_budget(long long elapsed_ms, long long soft_ms,
-                                 bool unstable_last) noexcept {
-    return soft_ms >= 0 && !unstable_last && elapsed_ms > soft_ms / 2;
+long long forecast_next_iteration_ms(long long last_iter_duration_ms) noexcept {
+    if (last_iter_duration_ms <= 0) {
+        return 0;
+    }
+    if (last_iter_duration_ms > kMaxTimeBudgetMs / kNextIterFactor) {
+        return kMaxTimeBudgetMs;
+    }
+    return last_iter_duration_ms * kNextIterFactor;
+}
+
+bool is_score_jump(int prev_score, int score) noexcept {
+    const long long diff = static_cast<long long>(score) - static_cast<long long>(prev_score);
+    const long long magnitude = diff < 0 ? -diff : diff;
+    return magnitude > kScoreJumpCp;
+}
+
+bool should_stop_for_soft_budget(long long elapsed_ms, long long soft_ms, bool unstable_last,
+                                 long long last_iter_duration_ms, long long hard_ms) noexcept {
+    if (soft_ms < 0) {
+        return false;
+    }
+    const long long elapsed = std::max(0LL, elapsed_ms);
+    const long long forecast = forecast_next_iteration_ms(last_iter_duration_ms);
+    const auto exceeds_after_forecast = [&](long long budget_ms) {
+        if (budget_ms < 0) {
+            return false;
+        }
+        if (elapsed > budget_ms) {
+            return true;
+        }
+        return forecast > budget_ms - elapsed;
+    };
+    if (unstable_last) {
+        // Нестабильная итерация идёт до hard, но не начинаем следующую,
+        // если прогноз заведомо не укладывается в жёсткий дедлайн.
+        return exceeds_after_forecast(hard_ms);
+    }
+    if (elapsed > soft_ms / 2) {
+        return true;
+    }
+    return exceeds_after_forecast(soft_ms);
 }
 
 bool should_start_next_iteration(int depth, long long elapsed_ms, long long soft_ms,
-                                 bool unstable_last) noexcept {
-    return depth <= 1 || !should_stop_for_soft_budget(elapsed_ms, soft_ms, unstable_last);
+                                 bool unstable_last, long long last_iter_duration_ms,
+                                 long long hard_ms) noexcept {
+    return depth <= 1 || !should_stop_for_soft_budget(elapsed_ms, soft_ms, unstable_last,
+                                                      last_iter_duration_ms, hard_ms);
 }
 
 int lmr_reduction(int depth, int legal) {
@@ -1467,23 +1523,36 @@ bool lmp_prune(int legal, int depth, int ply, bool pv_node, bool in_check, int r
     return legal > lmp_move_limit(depth);
 }
 
-TimeBudget compute_time_budget(long long remaining_ms, long long increment_ms, int movestogo) {
+TimeBudget compute_time_budget(long long remaining_ms, long long increment_ms, int movestogo,
+                               long long move_overhead_ms, long long opponent_remaining_ms) {
     if (remaining_ms < 0) {
         return {-1, -1};
     }
-    constexpr long long kMaxClock = 24LL * 60 * 60 * 1000; // сатурация 24 ч
-    constexpr long long kMoveOverhead = 30;
     constexpr long long kMinThink = 20;
-    const long long remaining = std::min(std::max(remaining_ms, 0LL), kMaxClock);
-    const long long increment = std::clamp(increment_ms, 0LL, kMaxClock);
-    const long long usable = std::max(0LL, remaining - kMoveOverhead);
+    const long long remaining = std::min(std::max(remaining_ms, 0LL), kMaxTimeBudgetMs);
+    const long long increment = std::clamp(increment_ms, 0LL, kMaxTimeBudgetMs);
+    // Move Overhead: отрицательный/огромный вход зажимается, чтобы
+    // отрицательный overhead не увеличивал usable сверх remaining.
+    const long long overhead = std::clamp(move_overhead_ms, 0LL, kMaxTimeBudgetMs);
+    const long long usable = std::max(0LL, remaining - overhead);
     const int div = movestogo > 0 ? std::max(1, movestogo) : 20;
-    const long long base = std::min(usable / div + increment / 2, kMaxClock);
+    const long long base = std::min(usable / div + increment / 2, kMaxTimeBudgetMs);
     const long long hard_cap = (81 * usable) / 100;
     // Минимум kMinThink действует и при base==0 (большой movestogo):
     // hard поднимается до kMinThink, но не выше hard-cap.
     long long hard = std::min(std::max(3 * base, kMinThink), hard_cap);
     long long soft = base;
+    // Лёгкий учёт часов соперника: только при известном (>= 0) и
+    // существенном запасе — остаток соперника не больше половины нашего
+    // (у нас минимум 2x времени). Увеличиваем soft на 20% (×6/5) с жёстким
+    // капом по hard: hard и hard_cap не меняются, таймфорфейт-риск прежний.
+    // Без данных о сопернике (opponent_remaining_ms < 0) — прежнее поведение.
+    if (opponent_remaining_ms >= 0 && remaining > 0) {
+        const long long opponent = std::min(opponent_remaining_ms, kMaxTimeBudgetMs);
+        if (opponent * 2 <= remaining) {
+            soft = std::min(hard, (base * 6) / 5);
+        }
+    }
     if (hard < soft) {
         soft = hard;
     }

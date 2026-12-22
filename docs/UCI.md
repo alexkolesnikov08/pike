@@ -26,9 +26,16 @@ printf 'uci\nisready\nposition startpos\ngo movetime 100\nquit\n' | ./build/pike
 | `d` | Вывод позиции. |
 | `bench` | Замер perft-набора P0. |
 | `setoption name Hash value N` | Размер таблицы транспозиций, 1..512 МБ; по умолчанию 32. |
-| `ucinewgame` | Очистка таблицы транспозиций. |
+| `setoption name Move Overhead value N` | Запас на оверхед интерфейса, 0..5000 мс; по умолчанию 30. На явный `go movetime` не влияет. |
+| `ucinewgame` | Очистка таблицы транспозиций и эвристик поиска; `Move Overhead` сохраняется. |
 
 `ucinewgame` во время поиска сначала останавливает поток поиска.
+
+`setoption name Move Overhead value N` принимает строго целое `0..5000` (имя
+`Move Overhead` — из двух слов, регистронезависимо). Невалидное значение
+печатает `info string invalid Move Overhead value` и не меняет текущее;
+валидное останавливает активный поиск и применяется к следующим `go` (кроме
+явного `movetime`). `ucinewgame` значение не сбрасывает.
 
 `setoption name Hash value N` срабатывает только для валидной опции `Hash` (имя и значение
 1..512): невалидная или чужая опция (например, `setoption name Hash value 999` или неизвестное
@@ -65,22 +72,32 @@ printf 'uci\nisready\nposition startpos\ngo movetime 100\nquit\n' | ./build/pike
 
 ## Управление временем
 
-Остаток и инкремент перед расчётом насыщаются 24 ч: `remaining = min(raw_remaining, 24 ч)`,
-`increment = clamp(raw_increment, 0, 24 ч)`. Далее:
+Остаток, инкремент и `Move Overhead` перед расчётом насыщаются 24 ч:
+`remaining = min(raw_remaining, 24 ч)`, `increment = clamp(raw_increment, 0, 24 ч)`,
+`overhead = clamp(Move Overhead, 0, 24 ч)` (опция UCI, по умолчанию 30 мс). Далее:
 
-- `usable = max(0, remaining - 30 мс)` (вычет Move Overhead 30 мс);
+- `usable = max(0, remaining - overhead)`;
 - `div = movestogo > 0 ? movestogo : 20`;
 - `base = min(usable / div + increment / 2, 24 ч)`;
 - `hard_cap = floor(0.81 * usable)`;
 - `soft = base`, `hard = min(max(3 * base, 20 мс), hard_cap)`; если `hard < soft`, то
   `soft = hard`;
+- лёгкий учёт часов соперника: если остаток соперника известен (`>= 0`) и не больше
+  половины нашего (`2 * opponent_remaining <= remaining`, у нас минимум двукратный
+  запас), то `soft = min(hard, 6 * base / 5)`; `hard` и `hard_cap` не меняются.
+  Без данных о сопернике поведение прежнее;
 - при `usable <= 2 мс` — `soft = hard = 0`; иначе если `soft < 20 мс`, то
   `soft = min(hard, 20 мс)` (Minimum Thinking Time).
 
-`soft` проверяется между итерациями: новая итерация не стартует после 50% `soft`, кроме
-нестабильной прошлой итерации — `unstable_last_`, fail-low на корне или смены лучшего хода:
-тогда следующая стартует и при `elapsed > soft/2`, вплоть до `hard` (см. CONCEPT §6). `hard`
-проверяется внутри поиска каждые 1024 узла. Явный `movetime` идёт до своего дедлайна.
+`soft` проверяется между итерациями: новая итерация не стартует, если прошло больше
+50% `soft` или прогноз следующей итерации (`elapsed + 2 * last_iter_duration`, где
+`last_iter_duration` — время прошлой итерации по `elapsed_ms`) не укладывается в
+`soft`. Нестабильная прошлая итерация — fail-low или fail-high на корне aspiration,
+смена лучшего хода, скачок оценки больше 50 cp (переходы в мат/из мата тоже считаются
+нестабильностью) — обходит soft-гейт и идёт до `hard`, но не стартует, если прогноз не
+укладывается в `hard`. Явный `movetime` (`soft = -1`) идёт до своего дедлайна без
+soft-гейта и прогноза. `hard` проверяется внутри поиска каждые 1024 узла (без
+изменений).
 
 Внутренний поиск учитывает явные временные лимиты и при `infinite` (например,
 `go ponder infinite ...` с лимитом после `ponderhit` завершается по лимиту и печатает

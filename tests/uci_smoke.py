@@ -279,9 +279,10 @@ def is_valid_position_command(tokens: list[str]) -> bool:
 
 
 def is_valid_setoption_command(tokens: list[str]) -> bool:
-    """Валидность setoption по cmd_setoption: только Hash, значение строго
-    целое 1..512 (прочий name и отсутствующее/битое value движок молча или с
-    ошибкой отвергает, поиск не глуша). Токены после value движок игнорирует."""
+    """Валидность setoption по cmd_setoption: Hash (1..512) или Move Overhead
+    (0..5000), значение строго целое; прочий name и отсутствующее/битое value
+    движок молча или с ошибкой отвергает, поиск не глуша. Токены после value
+    движок игнорирует."""
     if len(tokens) < 2 or tokens[1].lower() != "name":
         return False
     value_index = next(
@@ -289,10 +290,13 @@ def is_valid_setoption_command(tokens: list[str]) -> bool:
     )
     if value_index is None or value_index + 1 >= len(tokens):
         return False
-    if " ".join(tokens[2:value_index]).lower() != "hash":
-        return False
+    name = " ".join(tokens[2:value_index]).lower()
     value = _strict_int_token(tokens[value_index + 1])
-    return value is not None and 1 <= value <= 512
+    if name == "hash":
+        return value is not None and 1 <= value <= 512
+    if name == "move overhead":
+        return value is not None and 0 <= value <= 5000
+    return False
 
 
 def is_valid_perft_command(tokens: list[str]) -> bool:
@@ -1998,6 +2002,9 @@ def check_stale_pv_after_suppression_selftests() -> None:
     )
     assert is_valid_suppress_command("setoption name Hash value 512".split())
     assert is_valid_suppress_command("SETOPTION NAME HASH VALUE 8".split())
+    assert is_valid_suppress_command("setoption name Move Overhead value 0".split())
+    assert is_valid_suppress_command("setoption name Move Overhead value 5000".split())
+    assert is_valid_suppress_command("SETOPTION NAME MOVE OVERHEAD VALUE 30".split())
     assert is_valid_suppress_command("perft 6".split())
     assert is_valid_suppress_command("ucinewgame".split())
     assert is_valid_suppress_command("bench".split())
@@ -2016,6 +2023,12 @@ def check_stale_pv_after_suppression_selftests() -> None:
         "setoption name Hash value abc",
         "setoption name Hash value 64abc",
         "setoption name Hash",
+        "setoption name Move Overhead value -1",
+        "setoption name Move Overhead value 5001",
+        "setoption name Move Overhead value abc",
+        "setoption name Move Overhead value 30abc",
+        "setoption name Move Overhead",
+        "setoption name Move value 100",
         "setoption name Threads value 4",
         "perft 0",
         "perft 7",
@@ -3775,6 +3788,10 @@ def main() -> int:
         assert any(
             s == "option name Hash type spin default 32 min 1 max 512" for s in uci_seen
         ), uci_seen
+        assert any(
+            s == "option name Move Overhead type spin default 30 min 0 max 5000"
+            for s in uci_seen
+        ), uci_seen
 
         engine.send("isready")
         engine.expect_prefix("readyok", 10.0)
@@ -3823,6 +3840,89 @@ def main() -> int:
         engine.send("isready")
         engine.expect_prefix("readyok", 10.0)
         assert depth4_nodes() == 344
+
+        # Move Overhead: UCI-опция 0..5000, валидация, сохранение через
+        # ucinewgame и влияние на бюджет TM (но не на явный movetime).
+        # 5000 при wtime=5000 и movestogo=1 даёт usable=0 -> soft=hard=0:
+        # check_limits останавливает поиск до первой итерации, info depth нет
+        # даже при depth 4. ucinewgame значение Move Overhead не сбрасывает.
+        engine.send("setoption name Move Overhead value 5000")
+        engine.send("ucinewgame")
+        engine.send("isready")
+        engine.expect_prefix("readyok", 10.0)
+        engine.send("position startpos")
+        engine.send("go wtime 5000 btime 5000 movestogo 1 depth 4")
+        line, seen = engine.wait_line(bestmove_predicate, 5.0, "bestmove overhead 5000")
+        assert_legal_bestmove(engine, line)
+        assert not any(s.startswith("info depth ") for s in seen), (
+            f"overhead 5000 не обнулил бюджет (или сбросился на ucinewgame): {seen!r}"
+        )
+        engine.assert_no_extra_bestmove(0.02)
+
+        # 0: usable=5000, hard_cap=4025, depth 4 реально ищется и печатает
+        # info depth 4.
+        engine.send("setoption name Move Overhead value 0")
+        engine.send("isready")
+        engine.expect_prefix("readyok", 10.0)
+        engine.send("position startpos")
+        engine.send("go wtime 5000 btime 5000 movestogo 1 depth 4")
+        line, seen = engine.wait_line(bestmove_predicate, 5.0, "bestmove overhead 0")
+        assert_legal_bestmove(engine, line)
+        assert info_depths(seen) and max(info_depths(seen)) == 4, seen
+        engine.assert_no_extra_bestmove(0.02)
+
+        # Невалидные значения отклоняются сообщением и не меняют текущее 0:
+        # если бы 5001 применился, бюджет стал бы нулевым и info depth 4 не
+        # было бы; -1/abc/64abc не должны приниматься молча.
+        for bad in ("-1", "5001", "abc", "64abc"):
+            engine.send(f"setoption name Move Overhead value {bad}")
+            line, _ = engine.wait_line(
+                lambda s: "invalid Move Overhead value" in s,
+                2.0,
+                "invalid Move Overhead value message",
+            )
+            assert line == "info string invalid Move Overhead value", line
+        engine.send("position startpos")
+        engine.send("go wtime 5000 btime 5000 movestogo 1 depth 4")
+        line, seen = engine.wait_line(bestmove_predicate, 5.0, "bestmove after invalid overhead")
+        assert_legal_bestmove(engine, line)
+        assert info_depths(seen) and max(info_depths(seen)) == 4, seen
+        engine.assert_no_extra_bestmove(0.02)
+
+        # 100 при wtime=100, movestogo=1 -> usable=max(0, 100-100)=0 ->
+        # нулевой бюджет без info depth (дефолтные 30 дали бы usable=70 и
+        # ненулевой бюджет).
+        engine.send("setoption name Move Overhead value 100")
+        engine.send("isready")
+        engine.expect_prefix("readyok", 10.0)
+        engine.send("position startpos")
+        engine.send("go wtime 100 btime 100 movestogo 1 depth 4")
+        line, seen = engine.wait_line(bestmove_predicate, 5.0, "bestmove overhead 100")
+        assert_legal_bestmove(engine, line)
+        assert not any(s.startswith("info depth ") for s in seen), seen
+        engine.assert_no_extra_bestmove(0.02)
+
+        # Явный movetime не уменьшается на Move Overhead: при overhead 5000
+        # go movetime 100 обязан идти до своего дедлайна (окно 80..1000 мс;
+        # мутант, вычитающий overhead из movetime, вернулся бы мгновенно).
+        engine.send("setoption name Move Overhead value 5000")
+        engine.send("isready")
+        engine.expect_prefix("readyok", 10.0)
+        engine.send("position startpos")
+        started = time.perf_counter()
+        engine.send("go movetime 100")
+        line, _ = engine.wait_line(bestmove_predicate, 3.0, "bestmove movetime with overhead")
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        assert_legal_bestmove(engine, line)
+        assert 80.0 <= elapsed_ms < 1000.0, (
+            f"go movetime 100 с Move Overhead 5000 вне окна 80..1000 мс: {elapsed_ms:.1f} ms"
+        )
+        engine.assert_no_extra_bestmove(0.02)
+
+        # Вернуть дефолт для последующих TM-тестов.
+        engine.send("setoption name Move Overhead value 30")
+        engine.send("isready")
+        engine.expect_prefix("readyok", 10.0)
 
         # setoption/ucinewgame во время go infinite не должны гоняться с TT:
         # поток поиска обязан остановиться до изменения таблицы.

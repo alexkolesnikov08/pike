@@ -83,6 +83,7 @@ void UCI::cmd_uci() {
     send("id name " + std::string(kEngineName));
     send("id author Pike");
     send("option name Hash type spin default 32 min 1 max 512");
+    send("option name Move Overhead type spin default 30 min 0 max 5000");
     send("uciok");
 }
 
@@ -104,7 +105,22 @@ void UCI::cmd_setoption(std::istringstream& is) {
         }
         name += part;
     }
-    if (lower_ascii(name) != "hash") {
+    const std::string lower_name = lower_ascii(name);
+    if (lower_name != "hash" && lower_name != "move overhead") {
+        return;
+    }
+    if (lower_name == "move overhead") {
+        long long parsed = 0;
+        if (!parse_int64_strict(value, parsed) || parsed < kMinMoveOverheadMs ||
+            parsed > kMaxMoveOverheadMs) {
+            send("info string invalid Move Overhead value");
+            return;
+        }
+        if (fuzz_mode_) {
+            return;
+        }
+        stop_search(false);
+        move_overhead_ms_ = static_cast<int>(parsed);
         return;
     }
     int mb = 0;
@@ -228,7 +244,8 @@ void UCI::start_search(const Limits& limits) {
     }
 
     const Position snapshot = pos_;
-    search_thread_ = std::thread([this, snapshot, limits]() {
+    const int move_overhead_ms = move_overhead_ms_;
+    search_thread_ = std::thread([this, snapshot, limits, move_overhead_ms]() {
         SearchLimits search_limits;
         search_limits.depth = limits.depth;
         search_limits.nodes = limits.nodes;
@@ -237,15 +254,18 @@ void UCI::start_search(const Limits& limits) {
         search_limits.searchmoves = limits.searchmoves;
 
         // P3 time management: soft проверяется между итерациями, hard —
-        // в поиске каждые 1024 узла. База: usable/20 + inc/2,
-        // hard <= min(3*soft, 0.81*usable); оставляем Move Overhead.
+        // в поиске каждые 1024 узла. База: usable/20 + inc/2, где
+        // usable = remaining - Move Overhead; hard <= min(3*soft, 0.81*usable).
+        // При известном запасе времени против часов соперника soft слегка
+        // растёт (с капом по hard). Явный movetime сюда не попадает.
         if (search_limits.movetime < 0) {
             const Color us = snapshot.side_to_move();
             const long long raw_remaining = us == WHITE ? limits.wtime : limits.btime;
             const long long raw_increment = us == WHITE ? limits.winc : limits.binc;
+            const long long raw_opponent = us == WHITE ? limits.btime : limits.wtime;
             if (raw_remaining >= 0) {
-                const TimeBudget budget =
-                    compute_time_budget(raw_remaining, raw_increment, limits.movestogo);
+                const TimeBudget budget = compute_time_budget(
+                    raw_remaining, raw_increment, limits.movestogo, move_overhead_ms, raw_opponent);
                 search_limits.soft_time = budget.soft_ms;
                 search_limits.hard_time = budget.hard_ms;
             }
