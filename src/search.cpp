@@ -785,6 +785,10 @@ class Searcher {
         const bool futility_candidate = depth == 1 && !in_check && !pv_node;
         const int futility_base = futility_candidate ? get_static_eval() : 0;
         const bool futility = futility_candidate && futility_base + 300 <= alpha;
+        // rule50 текущего узла (до хода), как у RFP/razoring/NMP; иначе
+        // тихий ход не-пешки проверял бы rule50+1 и отключал LMP на 89
+        // раньше объявленного порога.
+        const int node_rule50 = pos_.rule50();
         bool futility_pruned = false;
         bool lmp_pruned = false;
 
@@ -849,9 +853,14 @@ class Searcher {
             // ходов. Взятия, e.p. и все превращения отсекаются quiet-проверкой;
             // ходы с шахом — gives_check. Узел уже имеет легальные ходы
             // (legal > limit >= kLmpBase), поэтому ложный мат/пат невозможен.
-            // Оценка эвристическая: при lmp_pruned TT не пишем.
-            if (lmp_prune(legal, depth, ply, pv_node, in_check, pos_.rule50(), quiet,
-                          gives_check)) {
+            // На futility-узле LMP не применяется: futility уже отсекает все
+            // допустимые тихие ходы, а защищённые его draw-гардами ходы
+            // (повторение, пат, rule50>=100) резать нельзя — иначе верхняя
+            // граница futility_base + 300 нарушается. Поэтому lmp_pruned и
+            // futility_pruned взаимоисключающи. Оценка эвристическая: при
+            // lmp_pruned TT не пишем.
+            if (!futility &&
+                lmp_prune(legal, depth, ply, pv_node, in_check, node_rule50, quiet, gives_check)) {
                 lmp_pruned = true;
                 undo_move(m);
                 continue;
@@ -959,8 +968,8 @@ class Searcher {
             return in_check ? -MATE + ply : 0;
         }
         if (best == -INF && !futility_pruned) {
-            // Защитный путь: без futility все легальные ходы должны были
-            // получить оценку.
+            // Защитный путь: при !futility первый легальный ход не режется
+            // LMP/SEE и получает оценку, поэтому best == -INF недостижим.
             return futility_base;
         }
         if (futility_pruned) {

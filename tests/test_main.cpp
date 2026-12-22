@@ -2658,7 +2658,8 @@ void test_search() {
     // На depth 6 stale-узел после null даёт ложный cutoff за 1 узел, и
     // корректный перебор единственного хода тоже за 1 узел, поэтому depth 6
     // не различает. На depth 8 с работающими SEE-сортировкой, SEE-отсечениями,
-    // RFP, razoring и LMP корректно nodes=180434 (TT 1 МБ), мутант
+    // RFP, razoring и LMP корректно nodes=180435 (TT 1 МБ; +1 узел из-за
+    // отключения LMP на futility-узлах), мутант
     // opponent_has_move=true даёт другое число узлов. score/best на этом FEN
     // совпадают даже на depth 12, дискриминатор только nodes.
     {
@@ -2673,7 +2674,7 @@ void test_search() {
         CHECK(nmp_stale_res.depth == 8);
         CHECK(nmp_stale_res.best == nmp_stale.move_from_uci("b7b1"));
         CHECK(nmp_stale_res.score == 0);
-        CHECK(nmp_stale_res.nodes == 180434);
+        CHECK(nmp_stale_res.nodes == 180435);
     }
 
     // Регрессия запрета второго null подряд: на этой позиции на глубине 8
@@ -3357,6 +3358,46 @@ void test_search_lmp() {
         CHECK(res.score == 23);
         CHECK(res.best == pos.move_from_uci("g1f3"));
         CHECK(res.nodes == 760);
+        CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
+    }
+
+    // Регрессия futility+LMP: на futility-узле LMP не применяется, поэтому
+    // возвращается согласованная верхняя граница futility_base + 300, а
+    // защищённый draw-гардом ход в повторение не теряется.
+    // История — обратимый цикл, возвращающий исходный FEN в корень.
+    // При depth 2 первый разрешённый ход b1a3 (раньше по генерации, чем ход
+    // короля h1g2) ведёт в уже встречавшуюся позицию и даёт 0 (alpha корня
+    // = 0). Ход h1g2 попадает в не-PV узел чёрных depth=1: у белых конь и
+    // две пешки, static eval чёрных -375, futility_base + 300 = -75 < 0 и
+    // <= alpha = -1. У чёрных 6 легальных тихих ходов (порог LMP depth=1
+    // равен 4), а e4f5 — шестой легальный ход и возвращает в повторяющуюся
+    // позицию истории (ничья 0). Futility пропускает остальные тихие ходы, но
+    // e4f5 защищён его draw-гардом; LMP на futility-узле выключен, ход
+    // ищется и даёт 0: корректно score=0/best=b1a3/nodes=8.
+    // Мутант без !futility режет e4f5 по LMP (legal=6>4), остальные ходы
+    // узла отсечены futility, узел возвращает отрицательный cutoff
+    // min(alpha=-1, futility_base+300=-75) = -75 вместо 0; корень видит +75
+    // > alpha=0 и делает лишнюю PVS-перепроверку полного окна (score всё ещё
+    // 0, но nodes=16), поэтому регрессия ловится по точному счётчику узлов.
+    {
+        Position pos;
+        CHECK(pos.set("8/8/8/8/4k3/8/5P1P/1N5K w - - 0 1"));
+        for (const char* uci : {"b1a3", "e4f5", "a3b1", "f5e5", "h1g2", "e5f5", "g2h1", "f5e4"}) {
+            const Move m = pos.move_from_uci(uci);
+            CHECK(m != MOVE_NONE && pos.is_legal(m));
+            pos.make_move(m);
+        }
+        CHECK(pos.side_to_move() == WHITE);
+        TranspositionTable tt(1);
+        SearchLimits limits;
+        limits.depth = 2;
+        limits.searchmoves = {pos.move_from_uci("b1a3"), pos.move_from_uci("h1g2")};
+        std::atomic<bool> stop{false};
+        const SearchResult res = search(pos, limits, stop, tt);
+        CHECK(res.depth == 2);
+        CHECK(res.score == 0);
+        CHECK(res.best == pos.move_from_uci("b1a3"));
+        CHECK(res.nodes == 8);
         CHECK(res.best != MOVE_NONE && pos.is_legal(res.best));
     }
 
