@@ -24,6 +24,7 @@ add_library(pike_core STATIC
     src/movegen.cpp
     src/perft.cpp
     src/syzygy.cpp
+    src/network.cpp
     src/eval.cpp
     src/see.cpp
     src/movepicker.cpp
@@ -95,7 +96,11 @@ if(BUILD_TESTING)
     add_executable(pike_tests tests/test_main.cpp src/uci.cpp)
     target_link_libraries(pike_tests PRIVATE pike_core)
     target_compile_definitions(pike_tests PRIVATE
-        PIKE_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/syzygy")
+        PIKE_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/syzygy"
+        PIKE_NETWORK_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/network"
+    )
+    add_executable(pike_network_eval tests/network_eval.cpp)
+    target_link_libraries(pike_network_eval PRIVATE pike_core)
     add_test(NAME unit COMMAND pike_tests)
     add_test(NAME perft_quick COMMAND pike_tests --quick)
     add_test(NAME perft_full COMMAND pike_tests --full)

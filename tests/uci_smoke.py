@@ -3835,6 +3835,43 @@ def info_nodes(lines: list[str]) -> list[int]:
     return [int(m.group(1)) for s in lines for m in [re.search(r" nodes ([0-9]+)", s)] if m]
 
 
+def check_network_uci(binary: str) -> None:
+    """EvalFile: загрузка фикстуры, ошибка с fallback и очистка через UCI."""
+    fixture = Path(__file__).resolve().parent / "fixtures/network/tiny_b1_silu.pkbn"
+    assert fixture.is_file(), fixture
+    commands = (
+        "uci\n"
+        f"setoption name EvalFile value {fixture}\n"
+        "isready\n"
+        "setoption name EvalFile value /no/such/file.pkbn\n"
+        "isready\n"
+        "setoption name EvalFile value\n"
+        "isready\n"
+        "quit\n"
+    )
+    proc = subprocess.run(
+        [binary],
+        input=commands,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert proc.returncode == 0, (proc.returncode, proc.stderr)
+    lines = proc.stdout.splitlines()
+    assert any(
+        line == "info string EvalFile loaded: B1 768->8->4->1 silu params=6193"
+        for line in lines
+    ), lines
+    assert any(
+        line.startswith("info string EvalFile load failed:")
+        and line.endswith("(classical eval)")
+        for line in lines
+    ), lines
+    assert "info string EvalFile cleared (classical eval)" in lines, lines
+    assert lines.count("readyok") == 3, lines
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print(f"usage: {sys.argv[0]} /path/to/pike", file=sys.stderr)
@@ -3844,6 +3881,7 @@ def main() -> int:
     check_info_and_pv_selftests()
     check_engine_death_fails_fast()
     check_stale_pv_after_suppression_selftests()
+    check_network_uci(sys.argv[1])
     engine = Engine(sys.argv[1])
     try:
         engine.send("uci")
@@ -3857,6 +3895,9 @@ def main() -> int:
         assert any(
             s == "option name Move Overhead type spin default 30 min 0 max 5000"
             for s in uci_seen
+        ), uci_seen
+        assert any(
+            s == "option name EvalFile type string default <empty>" for s in uci_seen
         ), uci_seen
         assert any(
             s == "option name Ponder type check default false" for s in uci_seen

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "bitboard.h"
+#include "eval.h"
 #include "movegen.h"
 #include "perft.h"
 #include "search.h"
@@ -85,6 +86,7 @@ void UCI::cmd_uci() {
     send("id author Pike");
     send("option name Hash type spin default 32 min 1 max 512");
     send("option name Move Overhead type spin default 30 min 0 max 5000");
+    send("option name EvalFile type string default <empty>");
     send("option name Ponder type check default false");
     send("option name SyzygyPath type string default <empty>");
     send("option name SyzygyProbeDepth type spin default 1 min 1 max 100");
@@ -112,6 +114,41 @@ void UCI::cmd_setoption(std::istringstream& is) {
         name += part;
     }
     const std::string lower_name = lower_ascii(name);
+    if (lower_name == "evalfile") {
+        if (!found_value) {
+            send("info string invalid EvalFile value");
+            return;
+        }
+        std::string path;
+        std::getline(is, path);
+        std::size_t start = 0;
+        while (start < path.size() && (path[start] == ' ' || path[start] == '\t')) {
+            ++start;
+        }
+        std::size_t end = path.size();
+        while (end > start &&
+               (path[end - 1] == ' ' || path[end - 1] == '\t' || path[end - 1] == '\r')) {
+            --end;
+        }
+        path = path.substr(start, end - start);
+        if (fuzz_mode_) {
+            return;
+        }
+        stop_search(false);
+        if (path.empty()) {
+            unload_eval_network();
+            send("info string EvalFile cleared (classical eval)");
+            return;
+        }
+        std::string error;
+        if (!load_eval_network(path, error)) {
+            unload_eval_network();
+            send("info string EvalFile load failed: " + error + " (classical eval)");
+            return;
+        }
+        send("info string EvalFile loaded: " + eval_network_info());
+        return;
+    }
     if (lower_name == "syzygypath") {
         if (!found_value) {
             send("info string invalid SyzygyPath value");

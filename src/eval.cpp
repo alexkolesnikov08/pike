@@ -4,9 +4,11 @@
 // опубликованы на Chess Programming Wiki. Значения не меняем до SPSA.
 
 #include "eval.h"
+#include "network.h"
 
 #include <algorithm>
 #include <cstdlib>
+#include <memory>
 
 namespace pike {
 
@@ -125,9 +127,43 @@ const Tables& tables() {
     return t;
 }
 
+std::unique_ptr<Network> g_network;
+
 } // namespace
 
+bool load_eval_network(const std::string& path, std::string& error) {
+    auto fresh = std::make_unique<Network>();
+    if (!fresh->load(path, error)) {
+        return false;
+    }
+    g_network = std::move(fresh);
+    return true;
+}
+
+void unload_eval_network() {
+    g_network.reset();
+}
+
+bool has_eval_network() {
+    return g_network != nullptr;
+}
+
+std::uint64_t eval_network_parameters() {
+    return g_network != nullptr ? g_network->parameter_count() : 0;
+}
+
+std::string eval_network_info() {
+    return g_network != nullptr ? g_network->describe() : "classic";
+}
+
+float eval_network_logit(const Position& pos) {
+    return g_network != nullptr ? g_network->logit(pos) : 0.0f;
+}
+
 int evaluate(const Position& pos) {
+    if (g_network != nullptr) {
+        return g_network->eval_cp(pos);
+    }
     const Tables& t = tables();
     int mg[COLOR_NB] = {0, 0};
     int eg[COLOR_NB] = {0, 0};

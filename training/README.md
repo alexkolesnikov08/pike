@@ -136,6 +136,12 @@ nets/                          # gitignored, локальный кэш
 - Принятая сеть интегрируется отдельным PR. Гейт силы — только через
   `tools/measure.py` (fixed-N A/B или SPRT) и/или `ladder-v1`, тактика — через
   `tools/tactics.py`; решение о силе не принимается по loss/MAE/top-1.
+- Экспорт B1 в PKBN v1: `cd training && uv run python -m pike_train.export
+  --config configs/<id>.toml --weights runs/<id>/<id>.pt --out ../nets/<id>.pkbn`.
+  Парити Python↔C на N FEN: `training/scripts/check_network_parity.py`
+  (из тренировочного окружения, helper — `build/pike_network_eval`).
+  Рабочие веса лежат в игнорируемом `nets/`; в git — только код, формат и
+  маленькая golden-фикстура `tests/fixtures/network/`.
 - Успешный прогон, идущий в гейт, ссылается на `bench/runs/<id>/` и его
   манифест. Bench-подпись и запись в `CHANGELOG.md` — по обычным правилам
   ядра.
@@ -219,3 +225,5 @@ python3 training/scripts/kaggle_run.py training/configs/<id>.toml
   `20261223-b1-local-baseline.toml`.
 - 2026-12-23 — конфигурируемая сетка B1: `hidden`, активации, dropout,
   LayerNorm, AdamW/weight decay, cosine; 14 конфигов волны архитектуры.
+- 2026-12-23 — экспорт B1 в PKBN v1, парити-скрипт и golden-фикстура сети
+  для C++-тестов.

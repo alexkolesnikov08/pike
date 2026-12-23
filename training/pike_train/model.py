@@ -28,6 +28,10 @@ class B1(nn.Module):
             raise ValueError(f"B1: неизвестная активация: {activation!r}")
         if norm not in NORMS:
             raise ValueError(f"B1: неизвестная нормализация: {norm!r}")
+        self.hidden = tuple(int(h) for h in hidden)
+        self.activation = activation
+        self.dropout = float(dropout)
+        self.norm = norm
         layers: list[nn.Module] = []
         width = INPUT_SIZE
         for size in hidden:

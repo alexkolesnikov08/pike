@@ -4,7 +4,7 @@
 
 UCI-движок без внешних зависимостей. Упор на блиц, без привязки к одному контролю времени. Цель: 2300+ Elo в один поток — хорошо, 2550±50 — отлично.
 
-Статус: P0–P3.1 закрыты (этапы разработки, не релизы; версия движка 0.1.0, теги этапов `p3` и `p3.1`); финальный гейт P3.1 пройден — **+193,2 Elo** к P3 (95% CI +155,6…+235,4), STS v6 **582/1188** (+3,11 п.п. к P3); внешний preview P3.1 — **2424,9 ± 47,5** (4 CCRL-якоря, 320 партий); следующий этап — P4 (сеть). P3 — таблица транспозиций (`Hash` 1..512 МБ), PVS, killers/history, NMP, futility, LMR, aspiration, check extension, time management soft/hard; PeSTO-оценка и quiescence. Сети и реранкера пока нет.
+Статус: P0–P3.1 закрыты (этапы разработки, не релизы; версия движка 0.1.0, теги этапов `p3` и `p3.1`); финальный гейт P3.1 пройден — **+193,2 Elo** к P3 (95% CI +155,6…+235,4), STS v6 **582/1188** (+3,11 п.п. к P3); внешний preview P3.1 — **2424,9 ± 47,5** (4 CCRL-якоря, 320 партий); следующий этап — P4 (сеть). P3 — таблица транспозиций (`Hash` 1..512 МБ), PVS, killers/history, NMP, futility, LMR, aspiration, check extension, time management soft/hard; PeSTO-оценка и quiescence. В ветке `networks` добавлена экспериментальная оценка сетью B1 (`EvalFile`, по умолчанию выключена, fallback на PeSTO); реранкера пока нет.
 
 ## Результаты
 
@@ -102,14 +102,14 @@ python3 tools/tactics.py run --engine-cmd ./build/pike --engine-name PikeNew \
 printf 'uci\nisready\nposition startpos\ngo movetime 100\nquit\n' | ./build/pike
 ```
 
-Команды: `uci`, `isready`, `position [startpos|fen ...] [moves ...]`, `go`, `stop`, `ponderhit`, `quit`, `perft N` (глубина 1..6), `d`, `bench`, `setoption name Hash value N` (1..512 МБ, по умолчанию 32), `setoption name Move Overhead`, `Ponder`, `SyzygyPath`, `SyzygyProbeDepth`, `Syzygy50MoveRule`, `SyzygyProbeLimit`, `ucinewgame`. Полная спецификация — [`docs/UCI.md`](docs/UCI.md); семантика поиска и времени — [`CONCEPT.md`](CONCEPT.md) §6.
+Команды: `uci`, `isready`, `position [startpos|fen ...] [moves ...]`, `go`, `stop`, `ponderhit`, `quit`, `perft N` (глубина 1..6), `d`, `bench`, `setoption name Hash value N` (1..512 МБ, по умолчанию 32), `setoption name Move Overhead`, `setoption name EvalFile value <path>` (сеть B1 в PKBN v1; пусто — классический PeSTO), `Ponder`, `SyzygyPath`, `SyzygyProbeDepth`, `Syzygy50MoveRule`, `SyzygyProbeLimit`, `ucinewgame`. Полная спецификация — [`docs/UCI.md`](docs/UCI.md); семантика поиска и времени — [`CONCEPT.md`](CONCEPT.md) §6.
 
 ## Структура
 
 - `src/` — ядро и UCI.
-- `tests/` — unit/perft, дымовой UCI-тест, тесты измерительного протокола и маленькие Syzygy-фикстуры (`tests/fixtures/syzygy/`).
+- `tests/` — unit/perft, дымовой UCI-тест, тесты измерительного протокола, маленькие Syzygy-фикстуры (`tests/fixtures/syzygy/`) и golden-сеть PKBN (`tests/fixtures/network/`); `network_eval.cpp` — helper для парити Python↔C.
 - `docs/` — UCI-спецификация (`docs/UCI.md`), история ревью (`docs/review-log.md`) и research-записки (`docs/research/`).
-- `training/` — правила и спецификация ML-экспериментов (P4+), отдельный Python-проект: `pike_train/` (данные, B1, обучение, манифест) и `scripts/kaggle_run.py` (запуск на Kaggle).
+- `training/` — правила и спецификация ML-экспериментов (P4+), отдельный Python-проект: `pike_train/` (данные, B1, обучение, манифест, экспорт PKBN), `scripts/` (Kaggle, разбор глубины, парити сети, фикстуры).
 - `tools/referee.py` — судья случайных партий.
 - `tools/measure.py`, `tools/validate_bench.py`, `tools/ladder.py`, `tools/tactics.py` — A/B, SPRT, калибровка стенда, `ladder-v1` и STS v6 guardrail.
 - `.github/workflows/ci.yml` — сборка, тесты, ASan/UBSan, clang-format, ruff; `.github/dependabot.yml` — ежемесячные обновления GitHub Actions.

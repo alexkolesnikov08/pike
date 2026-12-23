@@ -3,6 +3,7 @@
 #include "eval.h"
 #include "movegen.h"
 #include "movepicker.h"
+#include "network.h"
 #include "perft.h"
 #include "position.h"
 #include "search.h"
@@ -5674,6 +5675,112 @@ void test_syzygy_search() {
     }
 }
 
+void test_network_fixture() {
+    namespace fs = std::filesystem;
+    const fs::path dir(PIKE_NETWORK_FIXTURE_DIR);
+    const fs::path net_path = dir / "tiny_b1_silu.pkbn";
+    const fs::path expected_path = dir / "tiny_b1_silu.expected";
+    unload_eval_network();
+    CHECK(!has_eval_network());
+
+    Network net;
+    std::string error;
+    CHECK(net.load(net_path.string(), error));
+    CHECK(net.loaded());
+    CHECK(net.describe() == "B1 768->8->4->1 silu params=6193");
+    CHECK(net.parameter_count() == 6193);
+
+    std::ifstream expected(expected_path);
+    CHECK(expected.good());
+    std::string line;
+    int checked = 0;
+    while (std::getline(expected, line)) {
+        if (line.empty()) {
+            continue;
+        }
+        const std::size_t tab1 = line.find('\t');
+        const std::size_t tab2 = line.find('\t', tab1 + 1);
+        CHECK(tab1 != std::string::npos && tab2 != std::string::npos);
+        if (tab1 == std::string::npos || tab2 == std::string::npos) {
+            continue;
+        }
+        const float expected_logit = std::stof(line.substr(0, tab1));
+        const int expected_cp = std::stoi(line.substr(tab1 + 1, tab2 - tab1 - 1));
+        const std::string fen = line.substr(tab2 + 1);
+        Position pos;
+        CHECK(pos.set(fen));
+        const float got = net.logit(pos);
+        CHECK(std::abs(got - expected_logit) <= 1e-4f);
+        CHECK(net.eval_cp(pos) == expected_cp);
+        ++checked;
+    }
+    CHECK(checked == 8);
+
+    // Глобальная загрузка для evaluate(): сеть имеет приоритет, unload
+    // возвращает классический PeSTO.
+    Position start;
+    CHECK(start.set(START_FEN));
+    const int classic_eval = evaluate(start);
+    CHECK(load_eval_network(net_path.string(), error));
+    CHECK(has_eval_network());
+    CHECK(eval_network_parameters() == 6193);
+    CHECK(eval_network_info() == net.describe());
+    CHECK(evaluate(start) == net.eval_cp(start));
+    {
+        TranspositionTable net_tt(1);
+        SearchLimits net_limits;
+        net_limits.depth = 2;
+        std::atomic<bool> net_stop{false};
+        const SearchResult net_result = search(start, net_limits, net_stop, net_tt);
+        CHECK(is_ok(net_result.best));
+        CHECK(start.is_legal(net_result.best));
+        CHECK(net_result.nodes > 0);
+    }
+    unload_eval_network();
+    CHECK(!has_eval_network());
+    CHECK(evaluate(start) == classic_eval);
+
+    // Битый файл: неверная контрольная сумма, magic и версия отвергаются.
+    const fs::path tmp_dir = fs::temp_directory_path() / "pike_network_test";
+    std::error_code ec;
+    fs::create_directories(tmp_dir, ec);
+    const std::vector<std::uint8_t> original = [&]() {
+        std::ifstream in(net_path, std::ios::binary);
+        return std::vector<std::uint8_t>((std::istreambuf_iterator<char>(in)),
+                                         std::istreambuf_iterator<char>());
+    }();
+    auto write_variant = [&](const char* name, const std::vector<std::uint8_t>& bytes) {
+        const fs::path path = tmp_dir / name;
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+        return path;
+    };
+    std::vector<std::uint8_t> bad = original;
+    bad.back() ^= 0x01U;
+    const fs::path bad_sha = write_variant("bad_sha.pkbn", bad);
+    Network bad_net;
+    CHECK(!bad_net.load(bad_sha.string(), error));
+    CHECK(!bad_net.loaded());
+    CHECK(error.find("sha256") != std::string::npos);
+
+    bad = original;
+    bad[0] = static_cast<std::uint8_t>('X');
+    const fs::path bad_magic = write_variant("bad_magic.pkbn", bad);
+    CHECK(!bad_net.load(bad_magic.string(), error));
+    CHECK(error.find("magic") != std::string::npos);
+
+    bad = original;
+    bad[4] = 99;
+    const fs::path bad_version = write_variant("bad_version.pkbn", bad);
+    CHECK(!bad_net.load(bad_version.string(), error));
+    CHECK(error.find("версия") != std::string::npos);
+
+    CHECK(!load_eval_network((tmp_dir / "missing.pkbn").string(), error));
+    CHECK(!has_eval_network());
+    fs::remove_all(tmp_dir, ec);
+}
+
 void test_uci_fuzz_syzygy() {
     UCI uci(1);
     uci.fuzz_input("uci\n"
@@ -6071,6 +6178,7 @@ int main(int argc, char** argv) {
         test_syzygy_probe();
         test_syzygy_corrupt_bodies();
         test_syzygy_search();
+        test_network_fixture();
         test_uci_fuzz_syzygy();
         test_ponder_search();
         run_perft_cases(kQuickPerft, sizeof(kQuickPerft) / sizeof(kQuickPerft[0]));
@@ -6107,6 +6215,7 @@ int main(int argc, char** argv) {
         test_syzygy_probe();
         test_syzygy_corrupt_bodies();
         test_syzygy_search();
+        test_network_fixture();
         test_uci_fuzz_syzygy();
         test_ponder_search();
         run_perft_cases(kQuickPerft, sizeof(kQuickPerft) / sizeof(kQuickPerft[0]));

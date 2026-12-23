@@ -27,6 +27,7 @@ printf 'uci\nisready\nposition startpos\ngo movetime 100\nquit\n' | ./build/pike
 | `bench` | Замер perft-набора P0. |
 | `setoption name Hash value N` | Размер таблицы транспозиций, 1..512 МБ; по умолчанию 32. |
 | `setoption name Move Overhead value N` | Запас на оверхед интерфейса, 0..5000 мс; по умолчанию 30. На явный `go movetime` не влияет. |
+| `setoption name EvalFile value <path>` | Путь к сети B1 в формате PKBN v1 (string, по умолчанию пусто). Пусто или ошибка загрузки — fallback на классический PeSTO; валидная сеть заменяет оценку до очистки/нового `setoption`. |
 | `setoption name Ponder value true\|false` | Флаг готовности GUI к pondering (check, по умолчанию `false`); на настоящий `go ponder` и вывод `bestmove ... ponder` не влияет. |
 | `setoption name SyzygyPath value <пути...>` | Каталоги Syzygy-таблиц (string, по умолчанию пусто): несколько путей через `:` на Unix / `;` на Windows, пробелы в пути допустимы; пустое значение выключает таблицы. |
 | `setoption name SyzygyProbeDepth value N` | Минимальная остаточная глубина для пробы TB в negamax (spin, 1..100, по умолчанию 1); на корневую фильтрацию/оценку не влияет. |
@@ -45,6 +46,34 @@ printf 'uci\nisready\nposition startpos\ngo movetime 100\nquit\n' | ./build/pike
 принимает только `true`/`false`; иначе печатает `info string invalid Ponder
 value` и не меняет текущее. Валидное значение останавливает активный поиск
 (с подавлением его `bestmove`) и сохраняется через `ucinewgame`.
+
+## Сеть B1 (`EvalFile`)
+
+`uci` рекламирует `option name EvalFile type string default <empty>`. Пустой
+путь или незаданное значение при старте означают классический PeSTO;
+`setoption name EvalFile value` без пути очищает сеть и печатает
+`info string EvalFile cleared (classical eval)`. Путь к файлу читается целиком
+после остановки активного поиска (`stop_search(false)`):
+
+- при успехе печатает `info string EvalFile loaded: B1 <dims> <activation> params=<N>`
+  (для рабочей сети `B1 768->512->64->1 silu params=426625`) и переключает
+  `evaluate()` на сеть;
+- при ошибке (файл не открыт, битый magic/версия/размер/layers/SHA-256 payload)
+  печатает `info string EvalFile load failed: <причина> (classical eval)` и
+  оставляет/возвращает классический PeSTO;
+- `setoption name EvalFile` без `value` даёт `info string invalid EvalFile value`;
+- в `fuzz_input` файлы не читаются; `ucinewgame` загруженную сеть сохраняет.
+
+Формат PKBN v1 и экспорт из PyTorch описаны в
+[`training/SPEC.md`](../training/SPEC.md) §7.1 и `training/pike_train/export.py`.
+Сеть считает 12 плоскостей 8×8 от стороны хода (свои фигуры P,N,B,R,Q,K, затем
+чужие; для чёрных доска разворачивается по вертикали), SiLU между слоями,
+выход — логит WDL; оценка движка `cp = clamp(logit / 0.00368208, -1500, 1500)`.
+Первый слой вычисляется разреженно — суммой строк весов по активным фигурам;
+это та же математика, что у плотного слоя (проверено парити-тестом).
+Парити Python↔C++ на 100 FEN из val-выборки: `max |Δlogit| = 1.4e-6`,
+`cp` совпал в 100/100 позициях; golden-фикстура `tests/fixtures/network/`
+проверяется C++-тестом без torch.
 
 `setoption name Hash value N` срабатывает только для валидной опции `Hash` (имя и значение
 1..512): невалидная или чужая опция (например, `setoption name Hash value 999` или неизвестное
