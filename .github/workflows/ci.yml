@@ -18,7 +18,67 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      cpp: ${{ steps.filter.outputs.cpp }}
+      python: ${{ steps.filter.outputs.python }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Determine changed paths
+        id: filter
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+          else
+            base="${{ github.event.before }}"
+          fi
+          head="${{ github.sha }}"
+          if [ -n "$base" ] && ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$base" 2>/dev/null || base=""
+          fi
+          if [ -z "$base" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            # Новый ref или force-push без доступной базы: считаем, что изменилось всё.
+            files="$(git ls-tree -r --name-only "$head")"
+          else
+            files="$(git diff --name-only "$base" "$head")"
+          fi
+
+          cpp=false
+          python=false
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            case "$f" in
+              .github/workflows/*)
+                cpp=true
+                python=true
+                ;;
+              src/*|fuzz/*|CMakeLists.txt|CMakePresets.json|.clang-format|.clang-tidy)
+                cpp=true
+                ;;
+              tests/*|tools/*)
+                cpp=true
+                python=true
+                ;;
+              training/*|ruff.toml)
+                python=true
+                ;;
+            esac
+          done <<EOF
+          $files
+          EOF
+
+          {
+            echo "cpp=$cpp"
+            echo "python=$python"
+          } >> "$GITHUB_OUTPUT"
+
   build-and-test:
+    needs: changes
+    if: needs.changes.outputs.cpp == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -51,6 +111,8 @@ jobs:
         run: ctest --test-dir build --output-on-failure -L slow
 
   sanitize:
+    needs: changes
+    if: needs.changes.outputs.cpp == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -77,6 +139,8 @@ jobs:
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
 
   engine-only:
+    needs: changes
+    if: needs.changes.outputs.cpp == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -102,6 +166,8 @@ jobs:
           printf '%s\n' "$out" | grep -qx readyok
 
   format:
+    needs: changes
+    if: needs.changes.outputs.cpp == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -116,6 +182,8 @@ jobs:
             | xargs -0 clang-format --dry-run --Werror
 
   python-lint:
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -124,4 +192,4 @@ jobs:
         run: pip install ruff==0.16.6
 
       - name: Ruff check
-        run: ruff check tools tests
+        run: ruff check tools tests training

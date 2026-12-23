@@ -18,8 +18,9 @@
   ML-зависимостей.
 - `tools/` — измерительный стенд (stdlib + `python-chess`). Не импортирует
   `training/`, и наоборот.
-- `training/` не входит в CMake и в CI ядра (`.github/workflows/ci.yml`).
-  Обучение в CI не запускается.
+- `training/` не входит в CMake и в CI ядра (`.github/workflows/ci.yml`) — его
+  изменения не запускают сборку C++, только `ruff`; обучение в CI не
+  запускается.
 - `training/` — отдельный Python-проект (`training/pyproject.toml`, `uv.lock`);
   сейчас в нём документы, пакет `pike_train` (данные, B1, обучение, манифест)
   и оркестратор запуска на Kaggle `scripts/kaggle_run.py`.
