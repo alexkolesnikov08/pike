@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "id": "20261223-b1-arch-512x64-silu-s2",
+  "status": "ok",
+  "git_commit": "38fe19badab0d256e72a53df830532fca5cd6679",
+  "config": "training/configs/20261223-b1-arch-512x64-silu-s2.toml",
+  "dataset": {
+    "train": {
+      "name": "sf18-positions-dedup",
+      "sha256": "0ce75ceb6aa48a7775640c2f849d94404a80898951fffad35499800d97fc75eb"
+    },
+    "val": {
+      "name": "sf18-positions-dedup-group-holdout",
+      "sha256": "0ce75ceb6aa48a7775640c2f849d94404a80898951fffad35499800d97fc75eb"
+    }
+  },
+  "env": {
+    "python": "3.13.15",
+    "torch": "2.16.0",
+    "device": "mps"
+  },
+  "backend": "local",
+  "seed": 20261224,
+  "metrics": {
+    "train/wdl_loss": 0.541089,
+    "val/wdl_loss": 0.553814,
+    "val/brier": 0.013837,
+    "val/mae": 117.508
+  },
+  "artifacts": [
+    {
+      "name": "20261223-b1-arch-512x64-silu-s2",
+      "sha256": "24e2cf7ca2343293569174b90010b23ca416626b9587b2a2e7a9d8195d32c8ff"
+    }
+  ],
+  "duration_s": 44.6,
+  "notes": "Подтверждение топ-3 архитектурной/оптимизаторной волны; val — 10% групп того же CSV."
+}
