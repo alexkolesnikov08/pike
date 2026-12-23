@@ -94,13 +94,23 @@ def train_and_eval(
 
     model = build_model(cfg).to(device)
     log(f"модель: {cfg['model']['arch']}, параметров: {count_params(model)}")
-    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    optimizer_name = optim.get("optimizer", "adam")
+    weight_decay = float(optim.get("weight_decay", 0.0))
+    optimizer_cls = torch.optim.AdamW if optimizer_name == "adamw" else torch.optim.Adam
+    optimizer = optimizer_cls(model.parameters(), lr=lr, weight_decay=weight_decay)
+    scheduler_name = optim.get("scheduler", "constant")
+    scheduler = (
+        torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=0.0)
+        if scheduler_name == "cosine"
+        else None
+    )
     loss_fn = nn.BCEWithLogitsLoss()
 
     last_train_loss = float("nan")
     val_metrics: dict[str, float] = {}
     history: list[dict[str, float | int]] = []
     for epoch in range(1, epochs + 1):
+        lr_now = float(optimizer.param_groups[0]["lr"])
         model.train()
         perm = torch.randperm(len(train_y), device=device)
         running = 0.0
@@ -119,12 +129,15 @@ def train_and_eval(
         history.append(
             {
                 "epoch": epoch,
+                "lr": round(lr_now, 8),
                 "train/wdl_loss": round(last_train_loss, 6),
                 "val/wdl_loss": round(val_metrics["wdl_loss"], 6),
                 "val/brier": round(val_metrics["brier"], 6),
                 "val/mae": round(val_metrics["mae"], 3),
             }
         )
+        if scheduler is not None:
+            scheduler.step()
         log(
             f"эпоха {epoch}/{epochs}: train_loss={last_train_loss:.5f} "
             f"val_loss={val_metrics['wdl_loss']:.5f} brier={val_metrics['brier']:.5f} "

@@ -63,6 +63,10 @@ kind = "kaggle"   # local | kaggle
 Один запуск — одна гипотеза и один заранее объявленный критерий. Sweep —
 небольшой явный список конфигов, а не комбинаторный взрыв.
 
+Текущие поля B1: `[model]` — `hidden = [512, 64]` (или legacy `hidden1`/`hidden2`),
+`activation = relu | gelu | silu`, `dropout` (0..1), `norm = none | layernorm`;
+`[optim]` — `optimizer = adam | adamw`, `weight_decay`, `scheduler = constant | cosine`.
+
 ---
 
 ## 3. Манифест (`schema: 1`)

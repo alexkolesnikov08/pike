@@ -216,3 +216,5 @@ python3 training/scripts/kaggle_run.py training/configs/<id>.toml
 - 2026-12-23 — B1 baseline: дедуп позиций с усреднением дублей, групповой
   split, история обучения и сохранение val-предсказаний; конфиг
   `20261223-b1-local-baseline.toml`.
+- 2026-12-23 — конфигурируемая сетка B1: `hidden`, активации, dropout,
+  LayerNorm, AdamW/weight decay, cosine; 14 конфигов волны архитектуры.

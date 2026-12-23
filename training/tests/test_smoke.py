@@ -114,12 +114,35 @@ def test_csv_loader_dedup_averages_duplicate_positions(tmp_path: Path) -> None:
 
 
 def test_model_forward_shape() -> None:
-    model = B1(hidden1=32, hidden2=8)
+    model = B1(hidden=(32, 8))
     out = model(torch.zeros(4, INPUT_SIZE))
     assert out.shape == (4,)
     assert count_params(model) == INPUT_SIZE * 32 + 32 + 32 * 8 + 8 + 8 + 1
     with pytest.raises(ValueError):
         build_model({"model": {"arch": "nope"}})
+
+
+def test_b1_variants_forward() -> None:
+    model = build_model(
+        {
+            "model": {
+                "arch": "b1",
+                "hidden": [32, 16, 8],
+                "activation": "gelu",
+                "dropout": 0.1,
+                "norm": "layernorm",
+            }
+        }
+    )
+    out = model(torch.zeros(3, INPUT_SIZE))
+    assert out.shape == (3,)
+    for bad in (
+        {"arch": "b1", "hidden": [], "activation": "relu"},
+        {"arch": "b1", "hidden": [8], "activation": "nope"},
+        {"arch": "b1", "hidden": [8], "norm": "nope"},
+    ):
+        with pytest.raises(ValueError):
+            build_model({"model": bad})
 
 
 def test_train_and_eval_smoke() -> None:
@@ -136,13 +159,22 @@ def test_train_and_eval_smoke() -> None:
     }
     cfg = {
         "data": {"val_fraction": 0.25},
-        "model": {"arch": "b1", "hidden1": 16, "hidden2": 8},
-        "optim": {"lr": 1e-3, "batch": 16, "epochs": 2, "seed": 1},
+        "model": {"arch": "b1", "hidden": [16, 8], "activation": "silu"},
+        "optim": {
+            "lr": 1e-3,
+            "batch": 16,
+            "epochs": 2,
+            "seed": 1,
+            "optimizer": "adamw",
+            "weight_decay": 1e-2,
+            "scheduler": "cosine",
+        },
     }
     result = train_and_eval(data, cfg, torch.device("cpu"), log=lambda *_: None)
     assert set(result["metrics"]) == {"train/wdl_loss", "val/wdl_loss", "val/brier", "val/mae"}
     assert all(np.isfinite(list(result["metrics"].values())))
     assert len(result["history"]) == 2
+    assert result["history"][0]["lr"] > result["history"][1]["lr"]
     assert result["val_predictions"]["p"].shape[0] == len(result["val_idx"])
     assert np.all((result["val_predictions"]["p"] > 0) & (result["val_predictions"]["p"] < 1))
 

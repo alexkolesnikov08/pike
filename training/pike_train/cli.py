@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import platform
+import subprocess
 import sys
 import time
 import traceback
@@ -34,6 +35,26 @@ def _repo_root() -> Path:
     if KAGGLE_CODE.is_dir():
         return Path("/")
     return Path(__file__).resolve().parents[2]
+
+
+def _local_git_commit(repo_root: Path) -> str:
+    """Commit локального дерева; с суффиксом -dirty, если есть незакоммиченные изменения."""
+    try:
+        sha = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        dirty = subprocess.run(
+            ["git", "-C", str(repo_root), "status", "--porcelain"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown-local"
+    return f"{sha}-dirty" if dirty else sha
 
 
 def _env_block(device: str) -> dict:
@@ -112,6 +133,8 @@ def main(
             commit = "unknown-local"
             if version_file.is_file():
                 commit = version_file.read_text(encoding="utf-8").strip()
+            else:
+                commit = _local_git_commit(_repo_root())
 
         data_cfg = cfg["data"]
         train_file = resolve_data_file(data_cfg["train_dataset"], data_cfg["train_file"], _repo_root())

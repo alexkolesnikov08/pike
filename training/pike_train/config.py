@@ -58,10 +58,31 @@ def load_config(path: str | Path) -> dict[str, Any]:
     model = cfg["model"]
     if model.get("arch") != "b1":
         raise ValueError(f"config: [model].arch={model.get('arch')!r} не поддерживается")
-    for key in ("hidden1", "hidden2"):
-        value = model.get(key)
-        if not isinstance(value, int) or value <= 0:
-            raise ValueError(f"config: [model].{key} должен быть положительным целым")
+    hidden = model.get("hidden")
+    if hidden is not None:
+        if (
+            not isinstance(hidden, list)
+            or not hidden
+            or not all(isinstance(x, int) and x > 0 for x in hidden)
+        ):
+            raise ValueError("config: [model].hidden должен быть непустым списком положительных целых")
+    else:
+        for key in ("hidden1", "hidden2"):
+            value = model.get(key)
+            if not isinstance(value, int) or value <= 0:
+                raise ValueError(f"config: [model].{key} должен быть положительным целым")
+    activation = model.get("activation", "relu")
+    if activation not in ("relu", "gelu", "silu"):
+        raise ValueError("config: [model].activation должен быть relu, gelu или silu")
+    model["activation"] = activation
+    dropout = float(model.get("dropout", 0.0))
+    if not 0.0 <= dropout < 1.0:
+        raise ValueError("config: [model].dropout должен быть в [0, 1)")
+    model["dropout"] = dropout
+    norm = model.get("norm", "none")
+    if norm not in ("none", "layernorm"):
+        raise ValueError("config: [model].norm должен быть none или layernorm")
+    model["norm"] = norm
 
     optim = cfg["optim"]
     for key in ("lr", "batch", "epochs", "seed"):
@@ -69,6 +90,18 @@ def load_config(path: str | Path) -> dict[str, Any]:
             raise ValueError(f"config: [optim].{key} обязателен")
     if float(optim["lr"]) <= 0 or int(optim["batch"]) <= 0 or int(optim["epochs"]) <= 0:
         raise ValueError("config: [optim] lr, batch и epochs должны быть положительными")
+    optimizer = optim.get("optimizer", "adam")
+    if optimizer not in ("adam", "adamw"):
+        raise ValueError("config: [optim].optimizer должен быть adam или adamw")
+    optim["optimizer"] = optimizer
+    weight_decay = float(optim.get("weight_decay", 0.0))
+    if weight_decay < 0.0:
+        raise ValueError("config: [optim].weight_decay должен быть >= 0")
+    optim["weight_decay"] = weight_decay
+    scheduler = optim.get("scheduler", "constant")
+    if scheduler not in ("constant", "cosine"):
+        raise ValueError("config: [optim].scheduler должен быть constant или cosine")
+    optim["scheduler"] = scheduler
 
     backend = cfg["backend"]
     if backend.get("kind") not in ("local", "kaggle"):

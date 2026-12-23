@@ -1,0 +1,33 @@
+id = "20261223-b1-arch-1024x64"
+hypothesis = "шире первый слой (1024x64): выигрыш от большей ёмкости"
+kill_criterion = "ошибка пайплайна, NaN или val/wdl_loss хуже контроля 512x64 (seed 20261223) больше чем на шум seed'ов"
+notes = "Волна архитектуры B1; val — 10% групп того же CSV, локальный разведпротокол, не внешний гейт."
+
+[data]
+format = "fen-eval-csv"
+train = "sf18-positions-dedup"
+train_dataset = "christofferbrandt/stockfish-position-evaluations"
+train_file = "stockfish_position_evaluations.csv"
+val = "sf18-positions-dedup-group-holdout"
+val_fraction = 0.1
+dedup = true
+split = "group-position"
+
+[model]
+arch = "b1"
+hidden = [1024, 64]
+activation = "relu"
+dropout = 0.0
+norm = "none"
+
+[optim]
+lr = 0.001
+batch = 512
+epochs = 20
+seed = 20261223
+optimizer = "adam"
+weight_decay = 0.0
+scheduler = "constant"
+
+[backend]
+kind = "local"
