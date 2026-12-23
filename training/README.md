@@ -20,8 +20,9 @@
   `training/`, и наоборот.
 - `training/` не входит в CMake и в CI ядра (`.github/workflows/ci.yml`).
   Обучение в CI не запускается.
-- В `training/` сейчас только документы (правила и спецификация); целевая
-  структура появляется вместе с кодом на старте P4.
+- `training/` — отдельный Python-проект (`training/pyproject.toml`, `uv.lock`);
+  сейчас в нём документы, пакет `pike_train` (данные, B1, обучение, манифест)
+  и оркестратор запуска на Kaggle `scripts/kaggle_run.py`.
 
 ---
 
@@ -49,6 +50,7 @@
 training/
   pyproject.toml, uv.lock
   pike_train/                  # код тренера, данных, экспорта
+  scripts/kaggle_run.py        # локальный оркестратор запуска на Kaggle
   configs/<id>.toml            # один файл = один запуск
   tests/                       # лёгкие тесты пайплайна
   results/<id>/                # в git, выборочно: manifest.json, report.md
@@ -184,9 +186,33 @@ B0/B1/B2. Код Stockfish и форков — ориентир, не копир
 - Не тащить DVC, git-lfs, БД и оркестраторы.
 - Не превращать ML-эксперимент в гейт силы: финал решает Elo.
 
+## 11. Запуск на Kaggle
+
+Один запуск — один kernel; код едет снимком закоммиченного состояния:
+
+```sh
+python3 training/scripts/kaggle_run.py training/configs/<id>.toml
+```
+
+Скрипт проверяет чистое дерево, обновляет приватный датасет `<owner>/pike-code`
+(`pike_train.zip` + `run.toml` + `VERSION` = commit), генерирует `kernel.py` и
+`kernel-metadata.json` в `training/runs/<id>/kernel/`, делает `kaggle kernels push`
+(T4 x2, без интернета), ждёт завершения, забирает output и логи в
+`training/runs/<id>/` и печатает манифест. Публикация результата — как обычно:
+выборочно скопировать `manifest.json` в `training/results/<id>/` и закоммитить.
+Данные — публичные Kaggle-датасеты из `[data]` конфига (монтируются в
+`/kaggle/input/<slug>/`). Локально код проверяется так:
+`cd training && uv sync && uv run pytest`, разведочный запуск —
+`uv run python -m pike_train.cli --config configs/<id>.toml --out-dir <dir>`.
+
 ---
 
 ## Changelog
 
 - 2026-12-17 — правила ведения и хранения ML-экспериментов.
 - 2026-12-22 — добавлен бэклог идей P4 (threats, pawn-pair, layer stacks, QAT).
+- 2026-12-23 — добавлены скелет `pike_train`, тесты и оркестратор Kaggle
+  (`scripts/kaggle_run.py`), конфиг B1 smoke.
+- 2026-12-23 — B1 baseline: дедуп позиций с усреднением дублей, групповой
+  split, история обучения и сохранение val-предсказаний; конфиг
+  `20261223-b1-local-baseline.toml`.

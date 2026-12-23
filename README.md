@@ -109,7 +109,7 @@ printf 'uci\nisready\nposition startpos\ngo movetime 100\nquit\n' | ./build/pike
 - `src/` — ядро и UCI.
 - `tests/` — unit/perft, дымовой UCI-тест, тесты измерительного протокола и маленькие Syzygy-фикстуры (`tests/fixtures/syzygy/`).
 - `docs/` — UCI-спецификация (`docs/UCI.md`), история ревью (`docs/review-log.md`) и research-записки (`docs/research/`).
-- `training/` — правила и спецификация ML-экспериментов (P4+), отдельный Python-проект; сейчас только документы.
+- `training/` — правила и спецификация ML-экспериментов (P4+), отдельный Python-проект: `pike_train/` (данные, B1, обучение, манифест) и `scripts/kaggle_run.py` (запуск на Kaggle).
 - `tools/referee.py` — судья случайных партий.
 - `tools/measure.py`, `tools/validate_bench.py`, `tools/ladder.py`, `tools/tactics.py` — A/B, SPRT, калибровка стенда, `ladder-v1` и STS v6 guardrail.
 - `.github/workflows/ci.yml` — сборка, тесты, ASan/UBSan, clang-format, ruff; `.github/dependabot.yml` — ежемесячные обновления GitHub Actions.

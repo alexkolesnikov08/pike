@@ -1,0 +1,28 @@
+id = "20261223-b1-local-baseline"
+hypothesis = "B1 baseline: плоский MLP 768->512->64->1 на дедуплицированном SF18 CSV даёт первый рабочий ориентир WDL-loss"
+kill_criterion = "ошибка пайплайна, NaN или val/wdl_loss не лучше случайного (>= ln 2 ~ 0.693)"
+notes = "Локальный разведочный baseline на Mac MPS; val — 10% групп позиций того же CSV, не внешний гейт. Дубли позиций усреднены по ключу из 4 полей FEN."
+
+[data]
+format = "fen-eval-csv"
+train = "sf18-positions-dedup"
+train_dataset = "christofferbrandt/stockfish-position-evaluations"
+train_file = "stockfish_position_evaluations.csv"
+val = "sf18-positions-dedup-group-holdout"
+val_fraction = 0.1
+dedup = true
+split = "group-position"
+
+[model]
+arch = "b1"
+hidden1 = 512
+hidden2 = 64
+
+[optim]
+lr = 0.001
+batch = 512
+epochs = 20
+seed = 20261223
+
+[backend]
+kind = "local"

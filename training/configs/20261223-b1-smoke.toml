@@ -1,0 +1,27 @@
+id = "20261223-b1-smoke"
+hypothesis = "B1 smoke: вертикальный срез Kaggle-пайплайна (данные Kaggle -> обучение -> манифест -> output -> локальный runs/)"
+kill_criterion = "любая ошибка пайплайна, отсутствие manifest.json в output или недоступность val-метрик"
+notes = "Smoke пайплайна: val — 10% срез того же CSV (не научный результат); модель — диагностический B1."
+
+[data]
+format = "fen-eval-csv"
+train = "sf18-positions-smoke"
+train_dataset = "christofferbrandt/stockfish-position-evaluations"
+train_file = "stockfish_position_evaluations.csv"
+val = "sf18-positions-smoke-holdout"
+val_fraction = 0.1
+max_positions = 100000
+
+[model]
+arch = "b1"
+hidden1 = 512
+hidden2 = 64
+
+[optim]
+lr = 0.001
+batch = 512
+epochs = 3
+seed = 20261223
+
+[backend]
+kind = "kaggle"
