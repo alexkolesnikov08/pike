@@ -1,0 +1,33 @@
+id = "20261223-b1-opt-silu-cosine"
+hypothesis = "косинусное затухание lr до 0 за 20 эпох против постоянного 1e-3"
+kill_criterion = "ошибка/NaN или val/wdl_loss хуже SiLU-контроля (seed 20261223) более чем на шум seed'ов"
+notes = "Оптимизаторная волна на 512x64 SiLU от чистого коммита; val — 10% групп того же CSV."
+
+[data]
+format = "fen-eval-csv"
+train = "sf18-positions-dedup"
+train_dataset = "christofferbrandt/stockfish-position-evaluations"
+train_file = "stockfish_position_evaluations.csv"
+val = "sf18-positions-dedup-group-holdout"
+val_fraction = 0.1
+dedup = true
+split = "group-position"
+
+[model]
+arch = "b1"
+hidden = [512, 64]
+activation = "silu"
+dropout = 0.0
+norm = "none"
+
+[optim]
+lr = 0.001
+batch = 512
+epochs = 20
+seed = 20261223
+optimizer = "adam"
+weight_decay = 0.0
+scheduler = "cosine"
+
+[backend]
+kind = "local"
