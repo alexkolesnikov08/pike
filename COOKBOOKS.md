@@ -1,7 +1,7 @@
 # Pike — отложенные кукбуки (ждут своего часа)
 
 **Статус:** собрано из 10 подборок 2026-12-14. Гиперы не подбираем сейчас. Открывать только когда фаза началась.
-**Пины:** SF11 tag `sf_11` (`c3483fa`, 2020-01-18). Учитель SF19 — pin commit + net в журнал датасета. Книги — pin commit + SHA256.
+**Пины:** SF11 tag `sf_11` (`c3483fa`, 2020-01-18). Учитель — официальный Stockfish n5000 binpack (CC0 на Kaggle; ≈d12 по глубине, SF16/17; см. [`docs/research/teacher-nodes-5000.md`](docs/research/teacher-nodes-5000.md)) — pin commit + sha256 и net в журнал датасета. Книги — pin commit + SHA256.
 
 Оглавление: P0 → P1 → P2 → P2-P3 → P3 → P4.
 
@@ -108,7 +108,7 @@
 - [nnue-pytorch (official, не glinscott)](https://github.com/official-stockfish/nnue-pytorch) — тренер, smoke на 1M.
 - [binpack spec](https://github.com/official-stockfish/Stockfish/blob/tools/docs/binpack.md) — stem 32 байта: score/ply/result/move.
 - [Kai Chung zero-bootstrap](https://kaichung.dev/blog/posts/zero-bootstrap-nnue) — дисциплина SPRT.
-- Пайплайн: SF19 depth12, smoke 10–50M, рабочий 200M–1B, epoch ~100M. Источники UHO/DFRC + self-play, затем retrain на Lc0-mix. Фильтры skipping, TB-rescore. Val отдельный. Порядок: плоский MLP по доске (baseline) → HalfKA `768x2→256x2→32→1` (вторая сеть/reference) → свёртки → свёртки + channel attention (SE/CBAM). Loss WDL с lambda. QA255/QB64/SCALE400. C-инференс scalar, сверка на 100 FEN. NEON после accept.
+- Пайплайн: метки — официальный Stockfish n5000 binpack (CC0 на Kaggle; ≈d12 по глубине — медиана 11, IQR 9–13, знак 95,9%; учитель старее SF19, SF16/17; [`docs/research/teacher-nodes-5000.md`](docs/research/teacher-nodes-5000.md)), smoke 10–50M, рабочий 200M–1B, epoch ~100M. Источники UHO/DFRC + self-play, затем retrain на Lc0-mix. Фильтры skipping, TB-rescore. Val отдельный. Порядок: плоский MLP по доске (baseline) → HalfKA `768x2→256x2→32→1` (вторая сеть/reference) → свёртки → свёртки + channel attention (SE/CBAM). Loss WDL с lambda. QA255/QB64/SCALE400. C-инференс scalar, сверка на 100 FEN. NEON после accept.
 - Внешний guardrail: ChessBench test + puzzles.csv. Масштаб: test80 binpacks как референс.
 - Не тратить время: HalfKP/buckets сразу, свой парсер с нуля, миллиарды на старте, NEON сразу, policy/time-aware в первой сети.
 
